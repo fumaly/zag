@@ -1,0 +1,21 @@
+import math;
+import strings;
+import platform;
+import memory;
+
+fn main() -> i32 {
+    print(math.sqrt(9.0));
+    print(math.pow(2.0, 8.0));
+    print(math.floor(3.7));
+    print(math.abs(-2.5));
+    print(math.max_i(3, 9));
+
+    let joined: str = strings.concat("ab", "cd");
+    print(joined);
+    print(strings.eq("x", "x"));
+    print(strings.contains("zag language", "lang"));
+
+    print(platform.os());
+    print(memory.size_of(i32));
+    return 0;
+}

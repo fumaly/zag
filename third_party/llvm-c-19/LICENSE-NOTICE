@@ -1,0 +1,15 @@
+# Vendored LLVM C API headers (LLVM 19.1)
+
+The files under `include/` in this directory are taken verbatim from the LLVM
+Project (tag `llvmorg-19.1.0`, path `llvm/include/llvm-c/` and the generated
+`llvm/Config` files which are reproduced to match the system libLLVM 19.1
+build of Debian/Ubuntu).
+
+Copyright (c) LLVM contributors.
+Licensed under the Apache License v2.0 with LLVM Exceptions.
+See https://llvm.org/LICENSE.txt for the full license text.
+
+These headers are vendored so that Zag can compile against a system
+`libLLVM.so.19` even when the LLVM development package (which normally ships
+these headers) is not installed. Zag's own code is licensed under the MIT
+license; this directory is NOT covered by that license.

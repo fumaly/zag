@@ -1,0 +1,16 @@
+fn work(early: bool) -> i32 {
+    defer print("cleanup B");
+    defer print("cleanup A");
+    if early {
+        return 5;
+    }
+    print("body");
+    return 0;
+}
+
+fn main() -> i32 {
+    print(work(false));
+    print("---");
+    print(work(true));
+    return 0;
+}

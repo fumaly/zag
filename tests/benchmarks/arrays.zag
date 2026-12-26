@@ -1,0 +1,16 @@
+fn main() -> i32 {
+    let n: i64 = 2500000;
+    let data = alloc(i64, 2500000);
+    mut sum: i64 = 0;
+    unsafe {
+        for i in 0..n {
+            data[i] = i * 3;
+        }
+        for i in 0..n {
+            sum += data[i];
+        }
+    }
+    free(data);
+    print(sum);
+    return 0;
+}

@@ -1,0 +1,27 @@
+// Heap allocation, pointers, unsafe blocks, and defer.
+
+fn main() -> i32 {
+    let buffer = alloc(u8, 1024);
+    defer free(buffer);
+    print("Memory allocated!");
+
+    let boxed = alloc(i32, 4);
+    unsafe {
+        *boxed = 41;
+    }
+    unsafe {
+        *boxed = *boxed + 1;
+    }
+    unsafe {
+        print(*boxed);
+    }
+    free(boxed);
+
+    mut value: i32 = 100;
+    let ptr: *mut i32 = &mut value;
+    unsafe {
+        *ptr = 200;
+    }
+    print(value);
+    return 0;
+}

@@ -1,0 +1,11 @@
+fn main() -> i32 {
+    mut s: str = "start";
+    let mut i: i64 = 0;
+    while i < 100000 {
+        s = s + "x";
+        i += 1;
+    }
+    print(len(s));
+    free(s);
+    return 0;
+}

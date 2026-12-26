@@ -1,0 +1,33 @@
+/* optimizer.c - LLVM optimization via the new pass manager C API
+ * (LLVMRunPasses with "default<O1/O2/O3>" pipelines). */
+#include "optimizer.h"
+
+#include <llvm-c/Transforms/PassBuilder.h>
+#include <llvm-c/Error.h>
+
+const char *optimizer_pass_string(int level) {
+    switch (level) {
+    case 0: return NULL;
+    case 1: return "default<O1>";
+    case 2: return "default<O2>";
+    default: return "default<O3>";
+    }
+}
+
+int optimizer_run(LLVMModuleRef mod, LLVMTargetMachineRef tm, int level, Diag *diag) {
+    if (level <= 0) return 0;   /* -O0: no optimization passes */
+    const char *passes = optimizer_pass_string(level);
+    if (!passes) return 0;
+
+    LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
+    LLVMPassBuilderOptionsSetVerifyEach(opts, 1);
+    LLVMErrorRef err = LLVMRunPasses(mod, passes, tm, opts);
+    LLVMDisposePassBuilderOptions(opts);
+    if (err) {
+        const char *msg = LLVMGetErrorMessage(err);
+        diag_error(diag, loc_make(NULL, 0, 0), "LLVM optimization pipeline failed: %s", msg);
+        /* LLVMConsumeError(err); -- GetErrorMessage consumed it */
+        return 1;
+    }
+    return 0;
+}

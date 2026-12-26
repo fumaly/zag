@@ -1,0 +1,8 @@
+body
+cleanup A
+cleanup B
+0
+---
+cleanup A
+cleanup B
+5

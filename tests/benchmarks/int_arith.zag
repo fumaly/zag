@@ -1,0 +1,11 @@
+fn main() -> i32 {
+    mut x: i64 = 0;
+    let n: i64 = 50000000;
+    let mut i: i64 = 0;
+    while i < n {
+        x = x + i * 2 - (i % 7);
+        i += 1;
+    }
+    print(x);
+    return 0;
+}

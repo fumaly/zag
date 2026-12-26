@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    let i: i32 = 260;
+    let f: f64 = i as f64;
+    print(f);
+    let back: i8 = i as i8;
+    print(back);
+    let u: u8 = 200;
+    let widened: i32 = u as i32;
+    print(widened);
+    let flag: bool = true;
+    print(flag as i32);
+    let n: i32 = 0;
+    print(n as bool);
+    return 0;
+}

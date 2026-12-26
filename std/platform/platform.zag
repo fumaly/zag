@@ -1,0 +1,4 @@
+// Standard library: platform (compile-time target information).
+
+extern fn os() -> str;
+extern fn arch() -> str;

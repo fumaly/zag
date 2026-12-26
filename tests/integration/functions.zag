@@ -1,0 +1,24 @@
+// Functions, recursion, and multiple return paths.
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn fib(n: i32) -> i32 {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn greet() -> void {
+    print("hi from a void function");
+}
+
+fn main() -> i32 {
+    let result = add(10, 20);
+    print(result);
+    print(fib(12));
+    greet();
+    return 0;
+}

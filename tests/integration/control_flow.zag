@@ -1,0 +1,32 @@
+// If/else chains, while loops, for ranges, break and continue.
+
+fn main() -> i32 {
+    let x: i32 = 42;
+
+    if x > 100 {
+        print("huge");
+    } else if x > 40 {
+        print("medium");
+    } else {
+        print("small");
+    }
+
+    mut countdown: i32 = 5;
+    while countdown > 0 {
+        print(countdown);
+        countdown -= 1;
+    }
+
+    mut total: i32 = 0;
+    for i in 0..100 {
+        if i % 2 == 0 {
+            continue;
+        }
+        if i > 10 {
+            break;
+        }
+        total += i;
+    }
+    print(total);
+    return 0;
+}

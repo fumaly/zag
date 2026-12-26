@@ -1,0 +1,4 @@
+// Standard library: core.
+// Intrinsics always available without import: print, len, alloc, free.
+
+extern fn panic(message: str) -> void;

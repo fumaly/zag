@@ -1,0 +1,4 @@
+// Standard library: io.
+
+extern fn write(s: str) -> void;
+extern fn read_line() -> str;

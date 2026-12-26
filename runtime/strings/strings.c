@@ -1,0 +1,63 @@
+/* runtime/strings/strings.c - UTF-8 byte-slice string helpers. */
+#include "../runtime.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+unsigned char *zag_str_concat(const char *a, long long alen,
+                              const char *b, long long blen,
+                              long long *outlen) {
+    if (alen < 0) alen = 0;
+    if (blen < 0) blen = 0;
+    size_t n = (size_t)(alen + blen);
+    unsigned char *p = (unsigned char *)malloc(n ? n : 1);
+    if (!p) {
+        fprintf(stderr, "zag: out of memory in string concatenation (%zu bytes)\n", n);
+        exit(70);
+    }
+    if (alen) memcpy(p, a, (size_t)alen);
+    if (blen) memcpy(p + alen, b, (size_t)blen);
+    *outlen = (long long)n;
+    return p;
+}
+
+unsigned char zag_str_eq(const char *a, long long alen,
+                         const char *b, long long blen) {
+    if (alen != blen) return 0;
+    if (alen == 0) return 1;
+    return memcmp(a, b, (size_t)alen) == 0;
+}
+
+unsigned char zag_str_contains(const char *h, long long hl,
+                               const char *n, long long nl) {
+    if (nl == 0) return 1;
+    if (hl < nl || hl <= 0) return 0;
+    for (long long i = 0; i + nl <= hl; i++)
+        if (h[i] == n[0] && memcmp(h + i, n, (size_t)nl) == 0) return 1;
+    return 0;
+}
+
+/* std library API (std/strings) */
+long long zag_strings_len(const char *s, long long len) {
+    return len;
+}
+
+ZagStr zag_strings_concat(const char *a, long long alen,
+                          const char *b, long long blen) {
+    ZagStr r;
+    long long outlen = 0;
+    r.ptr = zag_str_concat(a, alen, b, blen, &outlen);
+    r.len = outlen;
+    return r;
+}
+
+unsigned char zag_strings_eq(const char *a, long long alen,
+                             const char *b, long long blen) {
+    return zag_str_eq(a, alen, b, blen);
+}
+
+unsigned char zag_strings_contains(const char *h, long long hl,
+                                   const char *n, long long nl) {
+    return zag_str_contains(h, hl, n, nl);
+}

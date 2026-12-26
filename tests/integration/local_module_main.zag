@@ -1,0 +1,7 @@
+import util_math;
+
+fn main() -> i32 {
+    print(util_math.triple(14));
+    print(util_math.label());
+    return 0;
+}

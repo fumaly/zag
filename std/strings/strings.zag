@@ -1,0 +1,6 @@
+// Standard library: strings (UTF-8 byte slices).
+
+extern fn len(s: str) -> usize;
+extern fn concat(a: str, b: str) -> str;
+extern fn eq(a: str, b: str) -> bool;
+extern fn contains(haystack: str, needle: str) -> bool;

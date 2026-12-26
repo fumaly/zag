@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    let mut i: i64 = 0;
+    while i < 1000000 {
+        let p = alloc(u8, 64);
+        free(p);
+        i += 1;
+    }
+    print(1000000);
+    return 0;
+}

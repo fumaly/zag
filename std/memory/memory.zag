@@ -1,0 +1,6 @@
+// Standard library: memory.
+// Intrinsics: alloc(T, count) and free are always available.
+
+extern fn alloc_bytes(n: usize) -> *mut u8;
+extern fn realloc(p: *mut u8, n: usize) -> *mut u8;
+extern fn size_of(t: i32) -> usize;   // called as memory.size_of(TYPE)

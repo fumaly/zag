@@ -1,0 +1,22 @@
+// UTF-8 strings: literals, concatenation, slicing, comparisons.
+
+fn main() -> i32 {
+    let greeting: str = "Hello";
+    let who: str = "Zag";
+
+    let message: str = greeting + ", " + who + "!";
+    print(message);
+    print(len(message));
+
+    let first: str = message[0..5];
+    print(first);
+    print(first == "Hello");
+
+    let slice: str = message[7..10];
+    print(slice);
+
+    let zws: str = "héllo wörld";
+    print(zws);
+    print(len(zws));
+    return 0;
+}

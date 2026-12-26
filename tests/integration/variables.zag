@@ -1,0 +1,26 @@
+// Variables, types, and inference.
+
+fn main() -> i32 {
+    let name: str = "Zag";
+    let age: i32 = 18;
+
+    mut counter: i32 = 0;
+    counter = counter + 1;
+    counter += 1;
+
+    let price: f64 = 19.99;
+    let ratio: f32 = 0.5;
+    let big: i64 = 9000000000;
+    let byte: u8 = 255;
+    let enabled: bool = true;
+
+    print(name);
+    print(age);
+    print(counter);
+    print(price);
+    print(ratio);
+    print(big);
+    print(byte);
+    print(enabled);
+    return 0;
+}
