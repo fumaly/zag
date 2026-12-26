@@ -76,10 +76,16 @@ executable.
 - Native Windows builds: LLVM-C library discovery, temporary build
   directories, directory enumeration for `zag test`, MSVC/clang link
   invocation, and byte-exact stdout (no CRLF translation).
+- Windows x64 ABI: extern `str` parameters are lowered to `ptr`+`len` and
+  returned strings are written through an out pointer, so the standard
+  string, I/O, and panic helpers link and run correctly.
+- `zag test` normalizes CRLF in expected output and selects
+  `<test>.zag.out.<os>` when present (`platform.os()` differs per host).
 - Native macOS builds: `mkdtemp` and dyld declarations are visible under
   the strict C11 feature macros.
 - CI installs LLVM from the runner's package manager (or Homebrew/Chocolatey)
-  instead of failing on distributions that `llvm.sh` does not support.
+  instead of failing on distributions that `llvm.sh` does not support, and
+  the full build/test matrix passes on Linux, macOS, and Windows.
 
 ### Known limitations
 
