@@ -15,7 +15,7 @@ set(ZAG_PROJECT "Zag")
 #      LLVM development install.
 #   2. No llvm-config, but headers and a libLLVM/LLVM-C library are found ->
 #      use them; fall back to the vendored llvm-c-19 headers if the headers
-#      are missing on Unix.
+#      are missing.
 #   3. Nothing found -> fatal error with installation instructions.
 #
 # Set LLVM_ROOT (or LLVM_DIR) to point at a non-standard LLVM install.
@@ -100,7 +100,10 @@ else()
         PATH_SUFFIXES lib lib64
         PATHS /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /usr/local/lib
         DOC "LLVM C API library")
-    if(LLVM_LIBRARY AND NOT LLVM_INCLUDE_DIR AND NOT WIN32)
+    if(LLVM_LIBRARY AND NOT LLVM_INCLUDE_DIR)
+        # The C API is ABI-stable; the vendored headers work with any
+        # modern LLVM shared library (Windows installers ship the .lib
+        # even when the llvm-c headers are absent).
         set(LLVM_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llvm-c-19/include")
         message(STATUS "Using vendored llvm-c headers with ${LLVM_LIBRARY}")
     endif()

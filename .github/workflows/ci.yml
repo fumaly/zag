@@ -53,8 +53,9 @@ jobs:
         run: |
           Write-Host "LLVM_ROOT=$env:LLVM_ROOT"
           Get-ChildItem "$env:LLVM_ROOT" -Force | Select-Object Name
-          if (Test-Path "$env:LLVM_ROOT\lib") {
-            Get-ChildItem "$env:LLVM_ROOT\lib" | Select-Object -First 80 Name
+          if (Test-Path "$env:LLVM_ROOT\include") {
+            Get-ChildItem "$env:LLVM_ROOT\include" | Select-Object -First 40 Name
+            Write-Host "llvm-c/Core.h exists: $(Test-Path "$env:LLVM_ROOT\include\llvm-c\Core.h")"
           }
 
       - name: Configure
