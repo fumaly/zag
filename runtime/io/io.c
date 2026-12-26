@@ -5,12 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-void zag_io_write(ZagStr s) {
+void zag_io_write(const char *p, long long len) {
     zag_rt_prepare_stdout();
-    fwrite(s.ptr, 1, (size_t)s.len, stdout);
+    fwrite(p, 1, (size_t)len, stdout);
 }
 
-ZagStr zag_io_read_line(void) {
+void zag_io_read_line(ZagStr *out) {
     size_t cap = 128, len = 0;
     unsigned char *buf = (unsigned char *)malloc(cap);
     if (!buf) goto oom;
@@ -25,10 +25,8 @@ ZagStr zag_io_read_line(void) {
         buf[len++] = (unsigned char)c;
     }
     buf[len] = '\0';
-    ZagStr r;
-    r.ptr = buf;
-    r.len = (long long)len;
-    return r;
+    out->ptr = buf;
+    out->len = (long long)len;
 oom:
     fprintf(stderr, "zag: out of memory reading input\n");
     exit(70);

@@ -133,6 +133,27 @@ static LLVMTypeRef fn_type_for(Bk *bk, Type **paramtys, size_t nparams, Type *re
     return LLVMFunctionType(r, ps, (unsigned)nparams, 0);
 }
 
+/* C has no portable aggregate-passing ABI, so an extern function receives
+ * every str as ptr+len and returns one through a leading out pointer. */
+static LLVMTypeRef extern_fn_type(Bk *bk, FnDecl *fd) {
+    size_t maxp = fd->nparams * 2 + 1;
+    LLVMTypeRef *ps = (LLVMTypeRef *)arena_alloc(bk->arena, maxp * sizeof(LLVMTypeRef));
+    size_t n = 0;
+    bool ret_str = type_is_str(fd->ret);
+    if (ret_str) ps[n++] = LLVMPointerTypeInContext(bk->ctx, 0);
+    for (size_t i = 0; i < fd->nparams; i++) {
+        Type *pt = fd->params[i]->ty;
+        if (type_is_str(pt)) {
+            ps[n++] = LLVMPointerTypeInContext(bk->ctx, 0);
+            ps[n++] = LLVMInt64TypeInContext(bk->ctx);
+        } else {
+            ps[n++] = lower_type(bk, pt);
+        }
+    }
+    LLVMTypeRef r = ret_str ? LLVMVoidTypeInContext(bk->ctx) : lower_type(bk, fd->ret);
+    return LLVMFunctionType(r, ps, (unsigned)n, 0);
+}
+
 static LLVMValueRef ensure_extern_fn(Bk *bk, FnDecl *fd) {
     for (size_t i = 0; i < bk->ef_count; i++)
         if (bk->ef_keys[i] == fd) return bk->ef_vals[i];
@@ -147,9 +168,7 @@ static LLVMValueRef ensure_extern_fn(Bk *bk, FnDecl *fd) {
         bk->ef_count++;
         return existing;
     }
-    Type **ptys = (Type **)arena_alloc(bk->arena, (fd->nparams ? fd->nparams : 1) * sizeof(Type *));
-    for (size_t i = 0; i < fd->nparams; i++) ptys[i] = fd->params[i]->ty;
-    LLVMTypeRef fnty = fn_type_for(bk, ptys, fd->nparams, fd->ret);
+    LLVMTypeRef fnty = extern_fn_type(bk, fd);
     LLVMValueRef fn = LLVMAddFunction(bk->mod, fd->symbol, fnty);
     bk->ef_keys = (FnDecl **)arena_resize(bk->arena, bk->ef_keys, bk->ef_count * sizeof(FnDecl *),
                                           (bk->ef_count + 1) * sizeof(FnDecl *));
@@ -265,7 +284,6 @@ static LLVMValueRef vof(ZVal *v) { return v ? (LLVMValueRef)v->lowered : NULL; }
 static LLVMValueRef slot_of(ZLocal *l) { return l ? (LLVMValueRef)l->lowered : NULL; }
 
 static LLVMTypeRef ity64(Bk *bk) { return LLVMInt64TypeInContext(bk->ctx); }
-static LLVMTypeRef ity8(Bk *bk)  { return LLVMInt8TypeInContext(bk->ctx); }
 static LLVMTypeRef ity1(Bk *bk)  { return LLVMIntTypeInContext(bk->ctx, 1); }
 
 /* bool i8 -> i1 for branches/conditions */
@@ -761,24 +779,47 @@ static void lower_instr(Bk *bk, ZInstr *i) {
                 fn = ensure_extern_fn(bk, i->callee);
             }
             if (!fn) break;
-            /* derive the function type from the declaration (uniqued in the
-             * LLVM context, so this is the exact type the fn was created with) */
             FnDecl *fd = i->callee;
-            Type **ptys = (Type **)arena_alloc(bk->arena, (fd->nparams ? fd->nparams : 1) * sizeof(Type *));
-            for (size_t k = 0; k < fd->nparams; k++) ptys[k] = fd->params[k]->ty;
-            LLVMTypeRef fnty = fn_type_for(bk, ptys, fd->nparams, fd->ret);
-            unsigned n = (unsigned)i->args.count;
-            LLVMValueRef *args = (LLVMValueRef *)arena_alloc(bk->arena, (n ? n : 1) * sizeof(LLVMValueRef));
-            for (unsigned k = 0; k < n; k++) {
-                ZVal *av = (ZVal *)i->args.items[k];
-                args[k] = vof(av);
-            }
             bool has_result = i->result && i->result->ty && !type_is_void(i->result->ty);
-            if (has_result) {
-                i->result->lowered = (void *)LLVMBuildCall2(bk->b, fnty, fn, args, n, "call");
+            unsigned n = (unsigned)i->args.count;
+            if (fd->zfunc) {
+                Type **ptys = (Type **)arena_alloc(bk->arena, (fd->nparams ? fd->nparams : 1) * sizeof(Type *));
+                for (size_t k = 0; k < fd->nparams; k++) ptys[k] = fd->params[k]->ty;
+                LLVMTypeRef fnty = fn_type_for(bk, ptys, fd->nparams, fd->ret);
+                LLVMValueRef *args = (LLVMValueRef *)arena_alloc(bk->arena, (n ? n : 1) * sizeof(LLVMValueRef));
+                for (unsigned k = 0; k < n; k++) args[k] = vof((ZVal *)i->args.items[k]);
+                if (has_result)
+                    i->result->lowered = (void *)LLVMBuildCall2(bk->b, fnty, fn, args, n, "call");
+                else
+                    LLVMBuildCall2(bk->b, fnty, fn, args, n, "");
             } else {
-                /* void calls must not produce a named value */
-                LLVMBuildCall2(bk->b, fnty, fn, args, n, "");
+                LLVMTypeRef fnty = extern_fn_type(bk, fd);
+                bool ret_str = type_is_str(fd->ret);
+                LLVMValueRef *args = (LLVMValueRef *)arena_alloc(bk->arena, (n * 2 + 1) * sizeof(LLVMValueRef));
+                unsigned ai = 0;
+                LLVMValueRef sret = NULL;
+                if (ret_str) {
+                    sret = LLVMBuildAlloca(bk->b, lower_type(bk, fd->ret), "sret");
+                    args[ai++] = sret;
+                }
+                for (unsigned k = 0; k < n; k++) {
+                    ZVal *av = (ZVal *)i->args.items[k];
+                    LLVMValueRef aval = vof(av);
+                    if (type_is_str(av->ty)) {
+                        args[ai++] = str_ptr(bk, aval);
+                        args[ai++] = str_len(bk, aval);
+                    } else {
+                        args[ai++] = aval;
+                    }
+                }
+                if (ret_str) {
+                    LLVMBuildCall2(bk->b, fnty, fn, args, ai, "");
+                    i->result->lowered = (void *)LLVMBuildLoad2(bk->b, lower_type(bk, fd->ret), sret, "sret.load");
+                } else if (has_result) {
+                    i->result->lowered = (void *)LLVMBuildCall2(bk->b, fnty, fn, args, ai, "call");
+                } else {
+                    LLVMBuildCall2(bk->b, fnty, fn, args, ai, "");
+                }
             }
         } else if (i->builtin) {
             LLVMValueRef r = lower_call_builtin(bk, i);
