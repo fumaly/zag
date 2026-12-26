@@ -22,28 +22,30 @@ jobs:
       - name: Install LLVM (Linux)
         if: runner.os == 'Linux'
         run: |
-          wget https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 19 || sudo /tmp/llvm.sh 18 || sudo /tmp/llvm.sh 17 || true
           sudo apt-get update
-          sudo apt-get install -y llvm-19-dev lld || \
-            sudo apt-get install -y llvm-18-dev || \
-            sudo apt-get install -y llvm-17-dev || true
-          echo "/usr/lib/llvm-19/bin" >> $GITHUB_PATH || true
-          llvm-config --version || true
+          sudo apt-get install -y llvm llvm-dev lld || \
+            sudo apt-get install -y llvm-19 llvm-19-dev lld || \
+            sudo apt-get install -y llvm-18 llvm-18-dev lld
+          llvm-config --version
 
       - name: Install LLVM (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install llvm || true
+          brew install llvm
+          echo "LLVM_ROOT=$(brew --prefix llvm)" >> $GITHUB_ENV
           echo "$(brew --prefix llvm)/bin" >> $GITHUB_PATH
+          "$(brew --prefix llvm)/bin/llvm-config" --version
 
       - name: Install LLVM (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install llvm -y --no-progress
-          echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $llvm = "C:\Program Files\LLVM"
+          if (-not (Test-Path $llvm)) { $llvm = "C:\Program Files (x86)\LLVM" }
+          if (Test-Path "$llvm\bin\llvm-config.exe") { & "$llvm\bin\llvm-config.exe" --version }
+          echo "LLVM_ROOT=$llvm" >> $env:GITHUB_ENV
+          echo "$llvm\bin" >> $env:GITHUB_PATH
 
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
@@ -71,4 +73,7 @@ jobs:
           $ZAG = "build/zag.exe"
           if (-not (Test-Path $ZAG)) { $ZAG = "build/${{ matrix.build_type }}/zag.exe" }
           & $ZAG version
-          & $ZAG run examples/hello.zag
+          & $ZAG build examples/hello.zag
+          if (-not (Test-Path "hello.exe")) { throw "hello.exe was not produced" }
+          & .\hello.exe
+          & $ZAG run examples/functions.zag

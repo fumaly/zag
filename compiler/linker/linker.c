@@ -10,10 +10,16 @@
 
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <unistd.h>
 
 #ifdef _WIN32
+#include <direct.h>
+#include <io.h>
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
 #endif
 
 static char *l_exe_dir(Arena *arena) {
@@ -84,14 +90,24 @@ char **linker_find_runtime_sources(Arena *arena, size_t *count) {
 
 /* check a command name is executable via PATH */
 static bool access_via_path(const char *name) {
-    if (strchr(name, '/')) return access(name, X_OK) == 0;
+    if (strchr(name, '/')
+#ifdef _WIN32
+        || strchr(name, '\\')
+#endif
+    ) return access(name, X_OK) == 0;
     const char *path = getenv("PATH");
+#ifdef _WIN32
+    const char *path_sep = ";";
+    if (!path || !path[0]) path = "";
+#else
+    const char *path_sep = ":";
     if (!path || !path[0]) path = "/usr/local/bin:/usr/bin:/bin";
+#endif
     char *copy = strdup(path);
     if (!copy) return false;
     char *save = NULL;
     bool found = false;
-    for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+    for (char *tok = strtok_r(copy, path_sep, &save); tok; tok = strtok_r(NULL, path_sep, &save)) {
         char full[4096];
         snprintf(full, sizeof full, "%s/%s", tok, name);
         if (access(full, X_OK) == 0) { found = true; break; }
@@ -100,11 +116,22 @@ static bool access_via_path(const char *name) {
     return found;
 }
 
+static bool is_msvc_driver(const char *cc) {
+    const char *base = path_basename(cc);
+    return !strcmp(base, "cl") || !strcmp(base, "cl.exe");
+}
+
 static const char *find_host_cc(void) {
     const char *envcc = getenv("ZAG_CC");
     if (envcc && envcc[0]) return envcc;
+#ifdef _WIN32
+    /* prefer clang: it ships with LLVM and can link with either the MSVC
+     * or MinGW toolchain; fall back to cl from a VS developer prompt. */
+    const char *candidates[] = { "clang", "cl", "gcc" };
+#else
     const char *candidates[] = { "cc", "gcc", "clang" };
-    for (size_t i = 0; i < 3; i++)
+#endif
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++)
         if (access_via_path(candidates[i])) return candidates[i];
     return NULL;
 }
@@ -121,10 +148,15 @@ int linker_link(Arena *arena, Diag *diag, const LinkOptions *opts) {
     }
 
     if (!cc) {
+#ifdef _WIN32
+        const char *tried = "clang, cl, gcc";
+#else
+        const char *tried = "cc, gcc, clang";
+#endif
         diag_error(diag, loc_make(NULL, 0, 0),
-                   "no C compiler driver found (looked for: cc, gcc, clang).\n"
+                   "no C compiler driver found (looked for: %s).\n"
                    "  The final link step uses the system C toolchain.\n"
-                   "  Install one, or set ZAG_CC to an explicit compiler path.");
+                   "  Install one, or set ZAG_CC to an explicit compiler path.", tried);
         return -1;
     }
 
@@ -137,16 +169,24 @@ int linker_link(Arena *arena, Diag *diag, const LinkOptions *opts) {
     }
 
     StrBuf cmd; sb_init(&cmd, arena);
-    sb_printf(&cmd, "%s -O2 -std=c11 ", cc);
-    if (!opts->is_native)
-        sb_printf(&cmd, "-target %s ", opts->triple);
-    sb_printf(&cmd, "\"%s\"", opts->obj_path);
-    for (size_t i = 0; i < nrt; i++)
-        sb_printf(&cmd, " \"%s\"", rt[i]);
-    sb_printf(&cmd, " -o \"%s\"", opts->out_exe);
-#ifndef __APPLE__
-    sb_printf(&cmd, " -lm");
+    if (is_msvc_driver(cc)) {
+        sb_printf(&cmd, "%s /nologo /O2 /std:c11", cc);
+        sb_printf(&cmd, " \"%s\"", opts->obj_path);
+        for (size_t i = 0; i < nrt; i++)
+            sb_printf(&cmd, " \"%s\"", rt[i]);
+        sb_printf(&cmd, " /Fe:\"%s\"", opts->out_exe);
+    } else {
+        sb_printf(&cmd, "%s -O2 -std=c11 ", cc);
+        if (!opts->is_native)
+            sb_printf(&cmd, "-target %s ", opts->triple);
+        sb_printf(&cmd, "\"%s\"", opts->obj_path);
+        for (size_t i = 0; i < nrt; i++)
+            sb_printf(&cmd, " \"%s\"", rt[i]);
+        sb_printf(&cmd, " -o \"%s\"", opts->out_exe);
+#if !defined(__APPLE__) && !defined(_WIN32)
+        sb_printf(&cmd, " -lm");
 #endif
+    }
 
     int rc = system(sb_cstr(&cmd));
     if (rc == -1) {

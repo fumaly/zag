@@ -14,6 +14,9 @@
  *
  * Exit codes: 0 success, 1 compilation/test failure, 2 usage error.
  */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "cli.h"
@@ -32,11 +35,17 @@
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#else
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #ifndef ZAG_VERSION_STRING
 #define ZAG_VERSION_STRING "0.0.1"
@@ -168,8 +177,19 @@ typedef struct BuildRequest {
 } BuildRequest;
 
 static char *make_temp_dir(Arena *arena) {
+#ifdef _WIN32
+    char base[MAX_PATH];
+    char path[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, base);
+    if (n == 0 || n >= MAX_PATH) return NULL;
+    if (!GetTempFileNameA(base, "zag", 0, path)) return NULL;
+    DeleteFileA(path);
+    if (!CreateDirectoryA(path, NULL)) return NULL;
+    return arena_strdup(arena, path);
+#else
     char tmpl[] = "/tmp/zag-build-XXXXXX";
     char *dir = strdup(tmpl);
+    if (!dir) return NULL;
     if (!mkdtemp(dir)) {
         fprintf(stderr, "zag: cannot create a temporary build directory\n");
         free(dir);
@@ -178,10 +198,25 @@ static char *make_temp_dir(Arena *arena) {
     char *a = arena_strdup(arena, dir);
     free(dir);
     return a;
+#endif
+}
+
+/* Best-effort removal of a private build/test directory. */
+static void remove_tree(const char *dir) {
+    if (!dir || !dir[0]) return;
+    char cmd[4096];
+#ifdef _WIN32
+    snprintf(cmd, sizeof cmd, "rmdir /s /q \"%s\"", dir);
+#else
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+#endif
+    (void)system(cmd);
 }
 
 static int run_process(const char *path) {
-    int rc = system(path);
+    char cmd[4096];
+    snprintf(cmd, sizeof cmd, "\"%s\"", path);
+    int rc = system(cmd);
     if (rc == -1) return -1;
 #ifdef _WIN32
     return rc;
@@ -245,7 +280,15 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
     char stem[256];
     snprintf(stem, sizeof stem, "%.*s", (int)stemlen, base);
     char *exe_name = req->exe_name ? arena_strdup(arena, req->exe_name) : arena_strdup(arena, stem);
+#ifdef _WIN32
+    if (!str_has_suffix(exe_name, ".exe") && !str_has_suffix(exe_name, ".EXE"))
+        exe_name = arena_sprintf(arena, "%s.exe", exe_name);
+#endif
+#ifdef _WIN32
+    char *obj_path = arena_sprintf(arena, "%s/%s.obj", workdir, stem);
+#else
     char *obj_path = arena_sprintf(arena, "%s/%s.o", workdir, stem);
+#endif
     char *ir_path = arena_sprintf(arena, "%s/%s.ll", workdir, stem);
     char *exe_path = arena_sprintf(arena, "%s/%s", workdir, exe_name);
 
@@ -450,7 +493,8 @@ static int cmd_build_run(int argc, char **argv, bool run) {
     req.file = file;
     req.opt_level = opt;
     req.exe_name = out_name;
-    req.out_dir = out_dir ? out_dir : (out_name ? "." : NULL);
+    /* build writes to the current directory by default; run uses a temp dir */
+    req.out_dir = out_dir ? out_dir : (run ? NULL : ".");
     req.target_spec = target;
     req.emit_llvm = emit_llvm;
     req.emit_zir = emit_zir;
@@ -465,14 +509,50 @@ static int cmd_build_run(int argc, char **argv, bool run) {
     }
     if (req.temp_dir && req.temp_dir[0]) {
         /* best-effort cleanup of the private temp dir contents */
-        char *rm = arena_sprintf(a, "rm -rf '%s'", req.temp_dir);
-        (void)system(rm);
+        remove_tree(req.temp_dir);
     }
     arena_destroy(a);
     return rc;
 }
 
 static char g_exit_detail[128];
+
+/* Append every readable .zag file in `dir` to files/contents. */
+static void collect_zag_sources(Arena *a, const char *dir,
+                                PtrList *files, PtrList *contents) {
+#ifdef _WIN32
+    char *pattern = path_join(a, dir, "*.zag");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const char *n = fd.cFileName;
+        char *full = path_join(a, dir, n);
+        char *src = NULL; size_t sl = 0;
+        if (read_entire_file(a, full, &src, &sl) == 0) {
+            ptrlist_push(contents, src);
+            ptrlist_push(files, full);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *n = de->d_name;
+        if (!str_has_suffix(n, ".zag")) continue;
+        char *full = path_join(a, dir, n);
+        char *src = NULL; size_t sl = 0;
+        if (read_entire_file(a, full, &src, &sl) == 0) {
+            ptrlist_push(contents, src);
+            ptrlist_push(files, full);
+        }
+    }
+    closedir(d);
+#endif
+}
 
 static int cmd_test(const char *dir) {
     const char *testdir = dir ? dir : "tests/integration";
@@ -484,21 +564,8 @@ static int cmd_test(const char *dir) {
 
     Arena *a = arena_create();
     PtrList files; ptrlist_init(&files, a);
-    /* enumerate *.zag in the directory */
     PtrList contents; ptrlist_init(&contents, a);
-    DIR *d = opendir(testdir);
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        const char *n = de->d_name;
-        if (!str_has_suffix(n, ".zag")) continue;
-        char *full = path_join(a, testdir, n);
-        char *src = NULL; size_t sl = 0;
-        if (read_entire_file(a, full, &src, &sl) == 0) {
-            ptrlist_push(&contents, src);
-            ptrlist_push(&files, full);
-        }
-    }
-    closedir(d);
+    collect_zag_sources(a, testdir, &files, &contents);
     if (files.count == 0) {
         fprintf(stderr, "zag: no .zag tests found in '%s'\n", testdir);
         arena_destroy(a);
@@ -528,6 +595,11 @@ static int cmd_test(const char *dir) {
 
         /* compile to temp dir; capture stdout to compare */
         char *tmp = make_temp_dir(a);
+        if (!tmp) {
+            printf("FAIL %-28s cannot create a temporary directory\n", path_basename(tf));
+            failed++;
+            continue;
+        }
         Diag *diag = diag_create(a);
         BuildRequest req;
         memset(&req, 0, sizeof req);
@@ -539,12 +611,13 @@ static int cmd_test(const char *dir) {
 
         if (rc != EXIT_OK) {
             printf("FAIL %-28s compile error\n", path_basename(tf));
+            remove_tree(tmp);
             failed++;
             continue;
         }
         /* run with redirected stdout */
         char *outpath = arena_sprintf(a, "%s/stdout.txt", tmp);
-        char *cmdbuf = arena_sprintf(a, "'%s' > '%s'", exe, outpath);
+        char *cmdbuf = arena_sprintf(a, "\"%s\" > \"%s\"", exe, outpath);
         int prc = system(cmdbuf);
         int code = 0;
 #ifdef _WIN32
@@ -586,8 +659,7 @@ static int cmd_test(const char *dir) {
             }
             failed++;
         }
-        char *rm = arena_sprintf(a, "rm -rf '%s'", tmp);
-        (void)system(rm);
+        remove_tree(tmp);
     }
     printf("\n%d passed, %d failed, %d total\n", passed, failed, (int)(passed + failed));
     arena_destroy(a);

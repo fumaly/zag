@@ -50,15 +50,18 @@ static void test_backend_ir(void) {
     memset(&opts, 0, sizeof opts);
     opts.opt_level = 0;
     opts.triple = "x86_64-unknown-linux-gnu";
-    opts.out_obj = "/tmp/zag_unit_test.o";
-    opts.out_ir = "/tmp/zag_unit_test.ll";
+    char obj[600], ir[600];
+    ut_tmp_path(obj, sizeof obj, "zag_unit_test.o");
+    ut_tmp_path(ir, sizeof ir, "zag_unit_test.ll");
+    opts.out_obj = obj;
+    opts.out_ir = ir;
     opts.module_name = "unittest";
     UT_CHECK(backend_compile(m->arena, m, d, &opts) == 0);
     UT_CHECK(!diag_has_errors(d));
-    UT_CHECK(file_exists("/tmp/zag_unit_test.o"));
+    UT_CHECK(file_exists(obj));
 
     /* inspect the emitted IR for expected content */
-    FILE *f = fopen("/tmp/zag_unit_test.ll", "rb");
+    FILE *f = fopen(ir, "rb");
     UT_CHECK(f != NULL);
     if (f) {
         char buf[65536];
@@ -83,8 +86,11 @@ static void test_backend_o_levels(void) {
         memset(&opts, 0, sizeof opts);
         opts.opt_level = level;
         opts.triple = "x86_64-unknown-linux-gnu";
-        opts.out_obj = "/tmp/zag_unit_test_o.o";
-        opts.out_ir = "/tmp/zag_unit_test_o.ll";
+        char obj[600], ir[600];
+        ut_tmp_path(obj, sizeof obj, "zag_unit_test_o.o");
+        ut_tmp_path(ir, sizeof ir, "zag_unit_test_o.ll");
+        opts.out_obj = obj;
+        opts.out_ir = ir;
         opts.module_name = "unittest";
         UT_CHECK(backend_compile(m->arena, m, d, &opts) == 0);
     }
@@ -99,8 +105,11 @@ static void test_optimization_changes_ir(void) {
     BackendOptions o1 = {0};
     o1.opt_level = 0;
     o1.triple = "x86_64-unknown-linux-gnu";
-    o1.out_obj = "/tmp/zag_u_o0.o";
-    o1.out_ir = "/tmp/zag_u_o0.ll";
+    char o0_obj[600], o0_ir[600];
+    ut_tmp_path(o0_obj, sizeof o0_obj, "zag_u_o0.o");
+    ut_tmp_path(o0_ir, sizeof o0_ir, "zag_u_o0.ll");
+    o1.out_obj = o0_obj;
+    o1.out_ir = o0_ir;
     o1.module_name = "t";
     UT_CHECK(m1 && backend_compile(m1->arena, m1, d1, &o1) == 0);
 
@@ -109,15 +118,18 @@ static void test_optimization_changes_ir(void) {
     BackendOptions o2 = {0};
     o2.opt_level = 2;
     o2.triple = "x86_64-unknown-linux-gnu";
-    o2.out_obj = "/tmp/zag_u_o2.o";
-    o2.out_ir = "/tmp/zag_u_o2.ll";
+    char o2_obj[600], o2_ir[600];
+    ut_tmp_path(o2_obj, sizeof o2_obj, "zag_u_o2.o");
+    ut_tmp_path(o2_ir, sizeof o2_ir, "zag_u_o2.ll");
+    o2.out_obj = o2_obj;
+    o2.out_ir = o2_ir;
     o2.module_name = "t";
     UT_CHECK(m2 && backend_compile(m2->arena, m2, d2, &o2) == 0);
 
     char *ir0 = NULL, *ir2 = NULL;
     size_t n0 = 0, n2 = 0;
-    read_entire_file(m1->arena, "/tmp/zag_u_o0.ll", &ir0, &n0);
-    read_entire_file(m2->arena, "/tmp/zag_u_o2.ll", &ir2, &n2);
+    read_entire_file(m1->arena, o0_ir, &ir0, &n0);
+    read_entire_file(m2->arena, o2_ir, &ir2, &n2);
     UT_CHECK(ir0 && ir2);
     /* at -O0 locals live in allocas; at -O2 mem2reg promotes them away
      * and the folded constant 42 is used directly */

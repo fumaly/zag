@@ -6,23 +6,28 @@
 #include <string.h>
 
 void zag_print_str(const char *p, long long len) {
+    zag_rt_prepare_stdout();
     fwrite(p, 1, (size_t)len, stdout);
     fputc('\n', stdout);
 }
 
 void zag_print_i64(long long v) {
+    zag_rt_prepare_stdout();
     fprintf(stdout, "%lld\n", v);
 }
 
 void zag_print_u64(unsigned long long v) {
+    zag_rt_prepare_stdout();
     fprintf(stdout, "%llu\n", v);
 }
 
 void zag_print_f64(double v) {
+    zag_rt_prepare_stdout();
     fprintf(stdout, "%.6g\n", v);
 }
 
 void zag_print_bool(unsigned char v) {
+    zag_rt_prepare_stdout();
     fputs(v ? "true\n" : "false\n", stdout);
 }
 

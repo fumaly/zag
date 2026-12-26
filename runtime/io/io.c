@@ -6,6 +6,7 @@
 #include <string.h>
 
 void zag_io_write(const char *p, long long len) {
+    zag_rt_prepare_stdout();
     fwrite(p, 1, (size_t)len, stdout);
 }
 

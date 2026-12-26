@@ -11,13 +11,37 @@ set(ZAG_PROJECT "Zag")
 # LLVM discovery
 #
 # Preference order:
-#   1. llvm-config is available -> use system LLVM development install.
-#   2. No llvm-config, but a system libLLVM shared library exists ->
-#      use the vendored llvm-c headers in third_party/llvm-c-19.
+#   1. llvm-config is available (PATH or a known install root) -> use that
+#      LLVM development install.
+#   2. No llvm-config, but headers and a libLLVM/LLVM-C library are found ->
+#      use them; fall back to the vendored llvm-c-19 headers if the headers
+#      are missing on Unix.
 #   3. Nothing found -> fatal error with installation instructions.
+#
+# Set LLVM_ROOT (or LLVM_DIR) to point at a non-standard LLVM install.
 # ---------------------------------------------------------------------------
+set(ZAG_LLVM_HINTS "")
+if(DEFINED ENV{LLVM_ROOT})
+    list(APPEND ZAG_LLVM_HINTS "$ENV{LLVM_ROOT}")
+endif()
+if(DEFINED ENV{LLVM_DIR})
+    list(APPEND ZAG_LLVM_HINTS "$ENV{LLVM_DIR}")
+endif()
+if(WIN32)
+    list(APPEND ZAG_LLVM_HINTS
+        "C:/Program Files/LLVM"
+        "C:/Program Files (x86)/LLVM")
+endif()
+
+set(ZAG_LLVM_NAMES LLVM-C LLVM
+    LLVM-22 LLVM-21 LLVM-20 LLVM-19 LLVM-18 LLVM-17 LLVM-16 LLVM-15)
+
 find_program(LLVM_CONFIG_EXE
-    NAMES llvm-config llvm-config-19 llvm-config-18 llvm-config-17 llvm-config-16
+    NAMES llvm-config
+          llvm-config-22 llvm-config-21 llvm-config-20 llvm-config-19
+          llvm-config-18 llvm-config-17 llvm-config-16 llvm-config-15
+    HINTS ${ZAG_LLVM_HINTS}
+    PATH_SUFFIXES bin
     DOC "Path to llvm-config")
 
 
@@ -33,8 +57,12 @@ if(LLVM_CONFIG_EXE)
     execute_process(COMMAND ${LLVM_CONFIG_EXE} --libdir
         OUTPUT_VARIABLE LLVM_LIBDIR
         OUTPUT_STRIP_TRAILING_WHITESPACE)
-    find_library(LLVM_LIBRARY NAMES LLVM LLVM-19 LLVM-18 LLVM-17 LLVM-16
+    find_library(LLVM_LIBRARY NAMES ${ZAG_LLVM_NAMES}
         PATHS ${LLVM_LIBDIR} NO_DEFAULT_PATH)
+    if(NOT LLVM_LIBRARY)
+        find_library(LLVM_LIBRARY NAMES ${ZAG_LLVM_NAMES}
+            HINTS ${LLVM_LIBDIR})
+    endif()
     if(NOT LLVM_LIBRARY)
         # fall back to the static component list
         execute_process(COMMAND ${LLVM_CONFIG_EXE} --libs core native
@@ -46,23 +74,39 @@ if(LLVM_CONFIG_EXE)
     endif()
     message(STATUS "LLVM version: ${LLVM_VERSION}")
 else()
-    message(STATUS "llvm-config not found; trying vendored llvm-c headers + system libLLVM")
+    message(STATUS "llvm-config not found; searching for LLVM headers and libraries")
+    find_path(LLVM_INCLUDE_DIR llvm-c/Core.h
+        HINTS ${ZAG_LLVM_HINTS}
+        PATH_SUFFIXES include)
     find_library(LLVM_LIBRARY
-        NAMES LLVM-19 LLVM-18 LLVM-17 LLVM-16 LLVM
+        NAMES ${ZAG_LLVM_NAMES}
+        HINTS ${ZAG_LLVM_HINTS}
+        PATH_SUFFIXES lib lib64
         PATHS /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib /usr/local/lib
-        DOC "System LLVM shared library")
-    if(LLVM_LIBRARY)
+        DOC "LLVM C API library")
+    if(LLVM_LIBRARY AND NOT LLVM_INCLUDE_DIR AND NOT WIN32)
         set(LLVM_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llvm-c-19/include")
         message(STATUS "Using vendored llvm-c headers with ${LLVM_LIBRARY}")
+    endif()
+    if(LLVM_LIBRARY AND LLVM_INCLUDE_DIR)
+        message(STATUS "Found LLVM library: ${LLVM_LIBRARY}")
+        message(STATUS "Found LLVM headers: ${LLVM_INCLUDE_DIR}")
     else()
         message(FATAL_ERROR
             "LLVM was not found. Install an LLVM development package:\n"
-            "  Debian/Ubuntu : sudo apt install llvm-19-dev\n"
+            "  Debian/Ubuntu : sudo apt install llvm-dev\n"
             "  Fedora        : sudo dnf install llvm-devel\n"
             "  macOS         : brew install llvm && export PATH=$(brew --prefix llvm)/bin:$PATH\n"
             "  Windows       : install LLVM from https://releases.llvm.org/ or 'choco install llvm'\n"
-            "and ensure 'llvm-config' is on your PATH, or set LLVM_LIBRARY/LLVM_INCLUDE_DIR manually.")
+            "and ensure 'llvm-config' is on your PATH, or set LLVM_ROOT\n"
+            "(or LLVM_LIBRARY/LLVM_INCLUDE_DIR) manually.")
     endif()
+endif()
+
+if(LLVM_LIBRARY)
+    set(ZAG_LLVM_LINK_LIBS ${LLVM_LIBRARY})
+else()
+    set(ZAG_LLVM_LINK_LIBS ${LLVM_LIB_NAMES})
 endif()
 
 # ---------------------------------------------------------------------------
@@ -88,16 +132,16 @@ set(ZAG_COMPILER_SOURCES
 
 add_executable(zag ${ZAG_COMPILER_SOURCES})
 target_include_directories(zag PRIVATE compiler)
-target_compile_options(zag PRIVATE -Wall -Wextra)
-target_compile_definitions(zag PRIVATE
-    ZAG_VERSION_STRING="${ZAG_VERSION}"
-    ZAG_LLVM_LIBDIR="${LLVM_LIBRARY_DIR}")
-target_include_directories(zag PRIVATE ${LLVM_INCLUDE_DIR})
-if(LLVM_LIBRARY)
-    target_link_libraries(zag PRIVATE ${LLVM_LIBRARY})
+if(MSVC)
+    target_compile_options(zag PRIVATE /W3)
+    target_compile_definitions(zag PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
 else()
-    target_link_libraries(zag PRIVATE ${LLVM_LIB_NAMES})
+    target_compile_options(zag PRIVATE -Wall -Wextra)
 endif()
+target_compile_definitions(zag PRIVATE
+    ZAG_VERSION_STRING="${ZAG_VERSION}")
+target_include_directories(zag PRIVATE ${LLVM_INCLUDE_DIR})
+target_link_libraries(zag PRIVATE ${ZAG_LLVM_LINK_LIBS})
 
 # ---------------------------------------------------------------------------
 # Runtime library (C). Both a static library and the plain sources are made
@@ -113,7 +157,12 @@ file(GLOB ZAG_RUNTIME_SOURCES CONFIGURE_DEPENDS
 
 add_library(zagrt STATIC ${ZAG_RUNTIME_SOURCES})
 target_include_directories(zagrt PRIVATE runtime)
-target_compile_options(zagrt PRIVATE -Wall -Wextra)
+if(MSVC)
+    target_compile_options(zagrt PRIVATE /W3)
+    target_compile_definitions(zagrt PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+else()
+    target_compile_options(zagrt PRIVATE -Wall -Wextra)
+endif()
 
 # ---------------------------------------------------------------------------
 # Unit tests (compiler internals)
@@ -125,16 +174,21 @@ set(ZAG_CORE_SOURCES ${ZAG_COMPILER_SOURCES})
 list(REMOVE_ITEM ZAG_CORE_SOURCES compiler/main.c)
 add_library(zagcore STATIC ${ZAG_CORE_SOURCES})
 target_include_directories(zagcore PUBLIC compiler ${LLVM_INCLUDE_DIR})
-target_compile_options(zagcore PRIVATE -Wall -Wextra)
+if(MSVC)
+    target_compile_options(zagcore PRIVATE /W3)
+    target_compile_definitions(zagcore PUBLIC _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+else()
+    target_compile_options(zagcore PRIVATE -Wall -Wextra)
+endif()
 target_compile_definitions(zagcore PUBLIC ZAG_VERSION_STRING="${ZAG_VERSION}")
 
-target_link_libraries(zag PRIVATE zagcore ${LLVM_LIBRARY})
+target_link_libraries(zag PRIVATE zagcore ${ZAG_LLVM_LINK_LIBS})
 
 file(GLOB ZAG_UNIT_TESTS CONFIGURE_DEPENDS tests/unit/test_*.c)
 foreach(test_src ${ZAG_UNIT_TESTS})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})
-    target_link_libraries(${test_name} PRIVATE zagcore ${LLVM_LIBRARY})
+    target_link_libraries(${test_name} PRIVATE zagcore ${ZAG_LLVM_LINK_LIBS})
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
 

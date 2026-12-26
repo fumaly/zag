@@ -284,10 +284,16 @@ int mkdir_p(const char *path) {
     if (n == 0 || n >= sizeof(tmp)) return -1;
     memcpy(tmp, path, n + 1);
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+#ifdef _WIN32
+        bool sep = (*p == '/' || *p == '\\');
+#else
+        bool sep = (*p == '/');
+#endif
+        if (sep) {
+            char saved = *p;
             *p = '\0';
             mkdir(tmp, 0755);
-            *p = '/';
+            *p = saved;
         }
     }
     if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
@@ -308,13 +314,34 @@ char *path_join(Arena *a, const char *dir, const char *name) {
     size_t dl = strlen(dir);
     StrBuf sb; sb_init(&sb, a);
     sb_putn(&sb, dir, dl);
-    if (dl && dir[dl - 1] != '/') sb_putc(&sb, '/');
+    if (dl && dir[dl - 1] != '/'
+#ifdef _WIN32
+        && dir[dl - 1] != '\\'
+#endif
+    ) sb_putc(&sb, '/');
     sb_puts(&sb, name);
     return arena_strdup(a, sb_cstr(&sb));
 }
 
+char *path_dirname(Arena *a, const char *path) {
+    if (!path) return arena_strdup(a, ".");
+    const char *sep = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bs = strrchr(path, '\\');
+    if (bs && (!sep || bs > sep)) sep = bs;
+#endif
+    if (!sep) return arena_strdup(a, ".");
+    size_t n = (size_t)(sep - path);
+    if (n == 0) n = 1;   /* "/file" or "\\file" keeps the root */
+    return arena_strndup(a, path, n);
+}
+
 const char *path_basename(const char *path) {
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bs = strrchr(path, '\\');
+    if (bs && (!slash || bs > slash)) slash = bs;
+#endif
     return slash ? slash + 1 : path;
 }
 

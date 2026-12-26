@@ -18,6 +18,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <direct.h>
+#include <io.h>
+#define strdup _strdup
+#define strtok_r strtok_s
+#define access _access
+#ifndef X_OK
+#define X_OK 0
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Arena allocator                                                      */
 /* ------------------------------------------------------------------ */
@@ -113,6 +127,7 @@ int mkdir_p(const char *path);
 
 bool str_ieq(const char *a, const char *b);          /* identifier equality */
 char *path_join(Arena *a, const char *dir, const char *name);
+char *path_dirname(Arena *a, const char *path);
 const char *path_basename(const char *path);
 const char *path_extension(const char *path);        /* "" or ".zag" */
 bool str_has_suffix(const char *s, const char *suffix);

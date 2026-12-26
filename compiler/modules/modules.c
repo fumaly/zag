@@ -69,13 +69,7 @@ ModuleLoader *mod_loader_create(Arena *arena, Diag *diag, const char *main_file)
     ml->diag = diag;
     ml->std_dir = (char *)mod_find_std_dir(arena);
     if (main_file) {
-        const char *slash = strrchr(main_file, '/');
-        if (slash) {
-            char *d = arena_strndup(arena, main_file, (size_t)(slash - main_file));
-            ml->main_dir = d[0] ? d : ".";
-        } else {
-            ml->main_dir = ".";
-        }
+        ml->main_dir = path_dirname(arena, main_file);
     }
     return ml;
 }
@@ -196,8 +190,7 @@ Module *mod_import(ModuleLoader *ml, const char *name, Loc loc) {
     Module *m = module_register(ml, name, path, prog);
 
     const char *saved_dir = ml->main_dir;
-    const char *slash = strrchr(path, '/');
-    if (slash) ml->main_dir = arena_strndup(ml->arena, path, (size_t)(slash - path));
+    ml->main_dir = path_dirname(ml->arena, path);
 
     for (size_t i = 0; i < prog->ndecls; i++) {
         Decl *d = prog->decls[i];

@@ -66,7 +66,20 @@ executable.
 - Benchmark suite: paired Zag/C programs (`tests/benchmarks/`), measured
   results in `docs/BENCHMARKS.md`.
 - `zag fmt`: real AST-based formatter (`--check` mode included).
-- CI workflows for Linux, macOS, and Windows runners.
+- CI builds and runs the full test suite natively on Linux, macOS, and
+  Windows runners.
+
+### Fixed
+
+- `zag build` without `-o` now writes the executable to the current
+  directory instead of a temporary directory that was deleted immediately.
+- Native Windows builds: LLVM-C library discovery, temporary build
+  directories, directory enumeration for `zag test`, MSVC/clang link
+  invocation, and byte-exact stdout (no CRLF translation).
+- Native macOS builds: `mkdtemp` and dyld declarations are visible under
+  the strict C11 feature macros.
+- CI installs LLVM from the runner's package manager (or Homebrew/Chocolatey)
+  instead of failing on distributions that `llvm.sh` does not support.
 
 ### Known limitations
 

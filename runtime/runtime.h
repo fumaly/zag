@@ -11,6 +11,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+
+/* Zag output is byte-oriented; stop the CRT from translating \n to \r\n. */
+static inline void zag_rt_prepare_stdout(void) {
+    static int done = 0;
+    if (!done) {
+        _setmode(_fileno(stdout), _O_BINARY);
+        done = 1;
+    }
+}
+#else
+static inline void zag_rt_prepare_stdout(void) {}
+#endif
+
 #if defined(_WIN32) && defined(ZAGRT_BUILD)
 #define ZAGRT_API __declspec(dllexport)
 #else
