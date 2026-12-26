@@ -127,6 +127,10 @@ int mkdir_p(const char *path);
 
 bool str_ieq(const char *a, const char *b);          /* identifier equality */
 char *path_join(Arena *a, const char *dir, const char *name);
+
+/* system() on Windows handles forward slashes poorly in quoted executable
+ * paths, so rewrite separators before running a shell command. */
+void cmd_native(char *cmd);
 char *path_dirname(Arena *a, const char *path);
 const char *path_basename(const char *path);
 const char *path_extension(const char *path);        /* "" or ".zag" */

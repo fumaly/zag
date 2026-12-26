@@ -336,6 +336,15 @@ char *path_dirname(Arena *a, const char *path) {
     return arena_strndup(a, path, n);
 }
 
+void cmd_native(char *cmd) {
+#ifdef _WIN32
+    for (char *p = cmd; *p; p++)
+        if (*p == '/') *p = '\\';
+#else
+    (void)cmd;
+#endif
+}
+
 const char *path_basename(const char *path) {
     const char *slash = strrchr(path, '/');
 #ifdef _WIN32
