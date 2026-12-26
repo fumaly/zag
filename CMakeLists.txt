@@ -28,10 +28,14 @@ if(DEFINED ENV{LLVM_DIR})
     list(APPEND ZAG_LLVM_HINTS "$ENV{LLVM_DIR}")
 endif()
 if(WIN32)
+    if(DEFINED ENV{ProgramFiles})
+        list(APPEND ZAG_LLVM_HINTS "$ENV{ProgramFiles}/LLVM")
+    endif()
     list(APPEND ZAG_LLVM_HINTS
         "C:/Program Files/LLVM"
         "C:/Program Files (x86)/LLVM")
 endif()
+message(STATUS "LLVM search hints: ${ZAG_LLVM_HINTS}")
 
 set(ZAG_LLVM_NAMES LLVM-C LLVM
     LLVM-22 LLVM-21 LLVM-20 LLVM-19 LLVM-18 LLVM-17 LLVM-16 LLVM-15)

@@ -47,6 +47,16 @@ jobs:
           echo "LLVM_ROOT=$llvm" >> $env:GITHUB_ENV
           echo "$llvm\bin" >> $env:GITHUB_PATH
 
+      - name: Show LLVM layout (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Write-Host "LLVM_ROOT=$env:LLVM_ROOT"
+          Get-ChildItem "$env:LLVM_ROOT" -Force | Select-Object Name
+          if (Test-Path "$env:LLVM_ROOT\lib") {
+            Get-ChildItem "$env:LLVM_ROOT\lib" | Select-Object -First 80 Name
+          }
+
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
 
