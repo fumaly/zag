@@ -10,10 +10,12 @@ int main(int argc, char **argv) {
         return 2;
     }
     char cmd[4096];
-    snprintf(cmd, sizeof cmd, "\"%s\" test \"%s\"", argv[1], argv[2]);
 #ifdef _WIN32
+    snprintf(cmd, sizeof cmd, "\"\"%s\" test \"%s\"\"", argv[1], argv[2]);
     for (char *p = cmd; *p; p++)
         if (*p == '/') *p = '\\';
+#else
+    snprintf(cmd, sizeof cmd, "\"%s\" test \"%s\"", argv[1], argv[2]);
 #endif
     int rc = system(cmd);
     if (rc == -1) return 1;

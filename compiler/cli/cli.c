@@ -216,7 +216,13 @@ static void remove_tree(const char *dir) {
 
 static int run_process(const char *path) {
     char cmd[4096];
+#ifdef _WIN32
+    /* cmd /c strips the first and last quote when a command starts with a
+     * quoted executable; wrap the whole command to keep the quotes paired. */
+    snprintf(cmd, sizeof cmd, "\"\"%s\"\"", path);
+#else
     snprintf(cmd, sizeof cmd, "\"%s\"", path);
+#endif
     cmd_native(cmd);
     int rc = system(cmd);
     if (rc == -1) return -1;
@@ -627,7 +633,11 @@ static int cmd_test(const char *dir) {
         }
         /* run with redirected stdout */
         char *outpath = arena_sprintf(a, "%s/stdout.txt", tmp);
+#ifdef _WIN32
+        char *cmdbuf = arena_sprintf(a, "\"\"%s\" > \"%s\"\"", exe, outpath);
+#else
         char *cmdbuf = arena_sprintf(a, "\"%s\" > \"%s\"", exe, outpath);
+#endif
         cmd_native(cmdbuf);
         int prc = system(cmdbuf);
         int code = 0;
