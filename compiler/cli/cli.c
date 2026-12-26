@@ -584,8 +584,16 @@ static int cmd_test(const char *dir) {
     int passed = 0, failed = 0;
     for (size_t i = 0; i < tests.count; i++) {
         char *tf = (char *)tests.items[i];
-        /* expected output file: <test>.zag.out */
-        char *exp = arena_sprintf(a, "%s.out", tf);
+        /* expected output: <test>.zag.out.<os> overrides <test>.zag.out */
+#if defined(_WIN32)
+        const char *host_os = "windows";
+#elif defined(__APPLE__)
+        const char *host_os = "macos";
+#else
+        const char *host_os = "linux";
+#endif
+        char *exp_os = arena_sprintf(a, "%s.out.%s", tf, host_os);
+        char *exp = file_exists(exp_os) ? exp_os : arena_sprintf(a, "%s.out", tf);
         bool has_exp = file_exists(exp);
         char *expected = NULL;
         size_t explen = 0;

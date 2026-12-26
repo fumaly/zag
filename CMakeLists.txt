@@ -35,6 +35,18 @@ if(WIN32)
         "C:/Program Files/LLVM"
         "C:/Program Files (x86)/LLVM")
 endif()
+
+# An explicit LLVM_ROOT is authoritative: Windows installs often lack
+# llvm-config and CMake's find_library can miss paths containing spaces.
+if(DEFINED ENV{LLVM_ROOT})
+    file(TO_CMAKE_PATH "$ENV{LLVM_ROOT}" ZAG_LLVM_ROOT)
+    if(EXISTS "${ZAG_LLVM_ROOT}/include/llvm-c/Core.h")
+        set(LLVM_INCLUDE_DIR "${ZAG_LLVM_ROOT}/include")
+    endif()
+    if(EXISTS "${ZAG_LLVM_ROOT}/lib/LLVM-C.lib")
+        set(LLVM_LIBRARY "${ZAG_LLVM_ROOT}/lib/LLVM-C.lib")
+    endif()
+endif()
 message(STATUS "LLVM search hints: ${ZAG_LLVM_HINTS}")
 
 set(ZAG_LLVM_NAMES LLVM-C LLVM
@@ -92,6 +104,8 @@ else()
         set(LLVM_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llvm-c-19/include")
         message(STATUS "Using vendored llvm-c headers with ${LLVM_LIBRARY}")
     endif()
+    message(STATUS "LLVM library: ${LLVM_LIBRARY}")
+    message(STATUS "LLVM headers: ${LLVM_INCLUDE_DIR}")
     if(LLVM_LIBRARY AND LLVM_INCLUDE_DIR)
         message(STATUS "Found LLVM library: ${LLVM_LIBRARY}")
         message(STATUS "Found LLVM headers: ${LLVM_INCLUDE_DIR}")
