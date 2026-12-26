@@ -210,9 +210,7 @@ int linker_link(Arena *arena, Diag *diag, const LinkOptions *opts) {
 #endif
     }
 
-    char *cmdline = arena_strdup(arena, sb_cstr(&cmd));
-    cmd_native(cmdline);
-    int rc = system(cmdline);
+    int rc = system(sb_cstr(&cmd));
     if (rc == -1) {
         diag_error(diag, loc_make(NULL, 0, 0), "failed to invoke the linker: %s", sb_cstr(&cmd));
         return -1;

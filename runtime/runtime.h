@@ -52,7 +52,7 @@ ZAGRT_API void zag_print_f64(double v);
 ZAGRT_API void zag_print_bool(unsigned char v);
 
 /* core: aborts with a message on stderr and exit code 1 */
-ZAGRT_API void zag_core_panic(const char *p, long long len);
+ZAGRT_API void zag_core_panic(ZagStr message);
 
 /* memory */
 ZAGRT_API void *zag_alloc(long long n, long long align);
@@ -70,17 +70,17 @@ ZAGRT_API unsigned char zag_str_eq(const char *a, long long alen,
 ZAGRT_API unsigned char zag_str_contains(const char *h, long long hl,
                                          const char *n, long long nl);
 
-/* strings (standard-library API: std/strings) */
-ZAGRT_API long long zag_strings_len(const char *s, long long len);
-ZAGRT_API ZagStr zag_strings_concat(const char *a, long long alen,
-                                    const char *b, long long blen);
-ZAGRT_API unsigned char zag_strings_eq(const char *a, long long alen,
-                                       const char *b, long long blen);
-ZAGRT_API unsigned char zag_strings_contains(const char *h, long long hl,
-                                             const char *n, long long nl);
+/* strings (standard-library API: std/strings).
+ * Zag str maps to ZagStr, so these take the struct by value: the generated
+ * code passes a {ptr,len} aggregate and every C ABI classifies it the same
+ * way on both sides of the call. */
+ZAGRT_API long long zag_strings_len(ZagStr s);
+ZAGRT_API ZagStr zag_strings_concat(ZagStr a, ZagStr b);
+ZAGRT_API unsigned char zag_strings_eq(ZagStr a, ZagStr b);
+ZAGRT_API unsigned char zag_strings_contains(ZagStr haystack, ZagStr needle);
 
 /* io */
-ZAGRT_API void zag_io_write(const char *p, long long len);
+ZAGRT_API void zag_io_write(ZagStr s);
 ZAGRT_API ZagStr zag_io_read_line(void);
 
 /* math */

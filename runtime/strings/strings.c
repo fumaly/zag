@@ -39,25 +39,24 @@ unsigned char zag_str_contains(const char *h, long long hl,
 }
 
 /* std library API (std/strings) */
-long long zag_strings_len(const char *s, long long len) {
-    return len;
+long long zag_strings_len(ZagStr s) {
+    return s.len;
 }
 
-ZagStr zag_strings_concat(const char *a, long long alen,
-                          const char *b, long long blen) {
+ZagStr zag_strings_concat(ZagStr a, ZagStr b) {
     ZagStr r;
     long long outlen = 0;
-    r.ptr = zag_str_concat(a, alen, b, blen, &outlen);
+    r.ptr = zag_str_concat((const char *)a.ptr, a.len,
+                           (const char *)b.ptr, b.len, &outlen);
     r.len = outlen;
     return r;
 }
 
-unsigned char zag_strings_eq(const char *a, long long alen,
-                             const char *b, long long blen) {
-    return zag_str_eq(a, alen, b, blen);
+unsigned char zag_strings_eq(ZagStr a, ZagStr b) {
+    return zag_str_eq((const char *)a.ptr, a.len, (const char *)b.ptr, b.len);
 }
 
-unsigned char zag_strings_contains(const char *h, long long hl,
-                                   const char *n, long long nl) {
-    return zag_str_contains(h, hl, n, nl);
+unsigned char zag_strings_contains(ZagStr haystack, ZagStr needle) {
+    return zag_str_contains((const char *)haystack.ptr, haystack.len,
+                            (const char *)needle.ptr, needle.len);
 }

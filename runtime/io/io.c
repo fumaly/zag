@@ -5,9 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-void zag_io_write(const char *p, long long len) {
+void zag_io_write(ZagStr s) {
     zag_rt_prepare_stdout();
-    fwrite(p, 1, (size_t)len, stdout);
+    fwrite(s.ptr, 1, (size_t)s.len, stdout);
 }
 
 ZagStr zag_io_read_line(void) {

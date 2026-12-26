@@ -210,7 +210,6 @@ static void remove_tree(const char *dir) {
 #else
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
 #endif
-    cmd_native(cmd);
     (void)system(cmd);
 }
 
@@ -223,7 +222,6 @@ static int run_process(const char *path) {
 #else
     snprintf(cmd, sizeof cmd, "\"%s\"", path);
 #endif
-    cmd_native(cmd);
     int rc = system(cmd);
     if (rc == -1) return -1;
 #ifdef _WIN32
@@ -605,8 +603,13 @@ static int cmd_test(const char *dir) {
         bool has_exp = file_exists(exp);
         char *expected = NULL;
         size_t explen = 0;
-        if (has_exp) {
-            read_entire_file(a, exp, &expected, &explen);
+        if (has_exp && read_entire_file(a, exp, &expected, &explen) == 0) {
+            /* a Windows checkout may hand us CRLF; compare byte output */
+            size_t w = 0;
+            for (size_t k = 0; k < explen; k++)
+                if (expected[k] != '\r') expected[w++] = expected[k];
+            expected[w] = '\0';
+            explen = w;
         }
 
         /* compile to temp dir; capture stdout to compare */
@@ -638,7 +641,6 @@ static int cmd_test(const char *dir) {
 #else
         char *cmdbuf = arena_sprintf(a, "\"%s\" > \"%s\"", exe, outpath);
 #endif
-        cmd_native(cmdbuf);
         int prc = system(cmdbuf);
         int code = 0;
 #ifdef _WIN32

@@ -45,7 +45,9 @@ void zag_slice_fail(const char *file, long long line, long long lo, long long hi
     exit(1);
 }
 
-void zag_core_panic(const char *p, long long len) {
+void zag_core_panic(ZagStr message) {
+    const char *p = (const char *)message.ptr;
+    long long len = message.len;
     fflush(stdout);
     fprintf(stderr, "zag: panic: %.*s\n", (int)len, p);
     exit(1);
