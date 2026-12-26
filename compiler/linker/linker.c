@@ -89,12 +89,34 @@ char **linker_find_runtime_sources(Arena *arena, size_t *count) {
 }
 
 /* check a command name is executable via PATH */
+static bool file_executable(const char *path) {
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+        return true;
+    const char *base = path_basename(path);
+    if (!strchr(base, '.')) {
+        static const char *exts[] = { ".exe", ".cmd", ".bat", ".com" };
+        char cand[4096];
+        for (size_t i = 0; i < sizeof exts / sizeof exts[0]; i++) {
+            snprintf(cand, sizeof cand, "%s%s", path, exts[i]);
+            attr = GetFileAttributesA(cand);
+            if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
+                return true;
+        }
+    }
+    return false;
+#else
+    return access(path, X_OK) == 0;
+#endif
+}
+
 static bool access_via_path(const char *name) {
     if (strchr(name, '/')
 #ifdef _WIN32
         || strchr(name, '\\')
 #endif
-    ) return access(name, X_OK) == 0;
+    ) return file_executable(name);
     const char *path = getenv("PATH");
 #ifdef _WIN32
     const char *path_sep = ";";
@@ -110,7 +132,7 @@ static bool access_via_path(const char *name) {
     for (char *tok = strtok_r(copy, path_sep, &save); tok; tok = strtok_r(NULL, path_sep, &save)) {
         char full[4096];
         snprintf(full, sizeof full, "%s/%s", tok, name);
-        if (access(full, X_OK) == 0) { found = true; break; }
+        if (file_executable(full)) { found = true; break; }
     }
     free(copy);
     return found;
