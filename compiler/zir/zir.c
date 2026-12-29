@@ -80,6 +80,8 @@ static ZLocal *local_new(ZGen *g, const char *name, Type *ty, bool is_param) {
     return l;
 }
 
+static void emit_own_set(ZGen *g, ZLocal *l, bool v, Loc loc);
+
 static ZVal *emit_v(ZGen *g, ZOp op, Type *ty, Loc loc) {
     ZInstr *i = instr_new(g, op, loc);
     i->ty = ty;
@@ -211,6 +213,11 @@ static ZVal *gen_binop(ZGen *g, Expr *e) {
     v->def->binop = op;
     v->def->a = l;
     v->def->b = r;
+    if (e->append_owned && e->u.binary.l->kind == EX_IDENT && e->u.binary.l->sym) {
+        v->def->append_owned = true;
+        v->def->owned_local = e->u.binary.l->sym->zlocal;
+        if (v->def->owned_local) v->def->owned_local->track_owned = true;
+    }
     /* str concatenation is a BINOP on str; the backend lowers it to a
      * runtime call (zag_str_concat) */
     return v;
@@ -238,6 +245,12 @@ static ZVal *gen_call(ZGen *g, Expr *e) {
     ZVal *v = emit_v(g, ZI_CALL, type_is_void(retty) ? NULL : retty, e->loc);
     if (e->builtin) {
         v->def->builtin = e->builtin;
+        if (e->builtin == BI_FREE && e->u.call.nargs == 1 &&
+            e->u.call.args[0] && e->u.call.args[0]->kind == EX_IDENT &&
+            e->u.call.args[0]->sym && e->u.call.args[0]->sym->zlocal) {
+            ZLocal *l = e->u.call.args[0]->sym->zlocal;
+            if (type_is_str(l->ty)) emit_own_set(g, l, false, e->loc);
+        }
         v->def->alloc_elem = e->alloc_elem;
     } else {
         v->def->callee = e->fn;
@@ -674,6 +687,13 @@ static void gen_assign(ZGen *g, Stmt *st) {
     ZVal *val = gen_expr(g, st->u.assign.value);
     if (addr && val)
         gen_store_addr(g, addr, val, st->loc);
+    if (st->u.assign.target->kind == EX_IDENT && st->u.assign.target->sym) {
+        ZLocal *l = st->u.assign.target->sym->zlocal;
+        if (l && type_is_str(l->ty)) {
+            if (val && val->def && val->def->append_owned) l->track_owned = true;
+            emit_own_set(g, l, st->u.assign.value->owns_value, st->loc);
+        }
+    }
 }
 
 static void gen_compound(ZGen *g, Stmt *st) {
@@ -688,8 +708,21 @@ static void gen_compound(ZGen *g, Stmt *st) {
         concat->ty = ty_str();
         concat->a = cur;
         concat->b = rhs;
+        concat->append_owned = st->u.compound.append_owned;
+        if (concat->append_owned && st->u.compound.target->kind == EX_IDENT &&
+            st->u.compound.target->sym) {
+            concat->owned_local = st->u.compound.target->sym->zlocal;
+            if (concat->owned_local) concat->owned_local->track_owned = true;
+        }
         concat->result = val_new(g, ty_str(), concat);
         gen_store_addr(g, addr, concat->result, st->loc);
+        if (st->u.compound.target->kind == EX_IDENT && st->u.compound.target->sym) {
+            ZLocal *l = st->u.compound.target->sym->zlocal;
+            if (l && type_is_str(l->ty)) {
+                l->track_owned = true;
+                emit_own_set(g, l, true, st->loc);
+            }
+        }
         return;
     }
     ZVal *res = emit_v(g, ZI_BINOP, st->u.compound.target->type, st->loc);
@@ -697,6 +730,13 @@ static void gen_compound(ZGen *g, Stmt *st) {
     res->def->a = cur;
     res->def->b = rhs;
     gen_store_addr(g, addr, res, st->loc);
+}
+
+static void emit_own_set(ZGen *g, ZLocal *l, bool v, Loc loc) {
+    if (!l) return;
+    ZInstr *i = instr_new(g, ZI_OWN_SET, loc);
+    i->local = l;
+    i->own_value = v;
 }
 
 static void gen_var(ZGen *g, Stmt *st) {
@@ -708,6 +748,10 @@ static void gen_var(ZGen *g, Stmt *st) {
     ZVal *addr = emit_v(g, ZI_LOCALADDR, ty_ptr(g->arena, ty, st->u.var.is_mut), st->loc);
     addr->def->local = l;
     if (init) gen_store_addr(g, addr, init, st->loc);
+    if (type_is_str(ty) && st->u.var.init && st->u.var.init->owns_value) {
+        l->track_owned = true;
+        emit_own_set(g, l, true, st->loc);
+    }
 }
 
 static void gen_stmt(ZGen *g, Stmt *st) {
@@ -850,6 +894,7 @@ const char *zirop_name(ZOp op) {
     case ZI_INDEXADDR: return "indexaddr";
     case ZI_SLICE: return "slice";
     case ZI_STRLEN: return "strlen";
+    case ZI_OWN_SET: return "ownset";
     case ZI_MAKEAGG: return "makeagg";
     case ZI_BR: return "br";
     case ZI_JMP: return "jmp";
@@ -965,6 +1010,9 @@ static void instr_print(StrBuf *sb, ZInstr *i) {
     case ZI_RET:
         sb_puts(sb, " ");
         val_ref(sb, i->a);
+        break;
+    case ZI_OWN_SET:
+        sb_printf(sb, " @%s = %d", i->local ? i->local->name : "?", i->own_value ? 1 : 0);
         break;
     default: break;
     }

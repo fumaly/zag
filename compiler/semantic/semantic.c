@@ -15,13 +15,15 @@
 /* ------------------------------------------------------------------ */
 
 typedef struct Scope {
-    PtrList vars;               /* VarSym* */
+    StrMap map;                 /* name -> VarSym* (same scope only) */
+    PtrList vars;               /* VarSym* declared in this scope (scratch) */
     struct Scope *parent;
 } Scope;
 
 static Scope *scope_push(Sem *s) {
     Scope *sc = (Scope *)arena_calloc(s->arena, sizeof(Scope));
-    ptrlist_init(&sc->vars, s->arena);
+    strmap_init(&sc->map, s->scratch ? s->scratch : s->arena);
+    ptrlist_init(&sc->vars, s->scratch ? s->scratch : s->arena);
     sc->parent = s->scope;
     s->scope = sc;
     return sc;
@@ -35,9 +37,8 @@ static Scope *scope_pop(Sem *s) {
 
 static VarSym *scope_find_local(Scope *sc, const char *name) {
     while (sc) {
-        list_for(VarSym, &sc->vars, it) {
-            if (!strcmp((*it)->name, name)) return *it;
-        }
+        VarSym *v = (VarSym *)strmap_get_cstr(&sc->map, name);
+        if (v) return v;
         sc = sc->parent;
     }
     return NULL;
@@ -45,13 +46,12 @@ static VarSym *scope_find_local(Scope *sc, const char *name) {
 
 static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Loc loc, bool is_param) {
     /* duplicate declaration in the SAME scope */
-    list_for(VarSym, &s->scope->vars, it) {
-        if (!strcmp((*it)->name, name)) {
-            diag_error(s->diag, loc, "duplicate declaration of '%s' in the same scope", name);
-            diag_hint(s->diag, "first declared at %s:%d:%d",
-                      (*it)->loc.file ? (*it)->loc.file : "?", (*it)->loc.line, (*it)->loc.col);
-            return NULL;
-        }
+    VarSym *prev = (VarSym *)strmap_get_cstr(&s->scope->map, name);
+    if (prev) {
+        diag_error(s->diag, loc, "duplicate declaration of '%s' in the same scope", name);
+        diag_hint(s->diag, "first declared at %s:%d:%d",
+                  prev->loc.file ? prev->loc.file : "?", prev->loc.line, prev->loc.col);
+        return NULL;
     }
     VarSym *v = (VarSym *)arena_calloc(s->arena, sizeof(VarSym));
     v->name = name;
@@ -60,7 +60,49 @@ static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Lo
     v->is_param = is_param;
     v->loc = loc;
     ptrlist_push(&s->scope->vars, v);
+    strmap_put(&s->scope->map, name, strlen(name), v);
     return v;
+}
+
+/* ------------------------------------------------------------------ */
+/* Ownership / borrow helpers                                           */
+/* ------------------------------------------------------------------ */
+
+static void own_clear_borrows(Sem *s) {
+    for (Scope *sc = s->scope; sc; sc = sc->parent)
+        for (size_t i = 0; i < sc->vars.count; i++) {
+            VarSym *v = (VarSym *)sc->vars.items[i];
+            v->mut_borrowed = false;
+            v->imm_borrowed = false;
+        }
+}
+
+static bool expr_is_owning(Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_CALL:   return e->builtin == BI_ALLOC;
+    case EX_IDENT:  return e->sym && e->sym->owns;
+    case EX_CAST:   return expr_is_owning(e->u.cast.e);
+    case EX_BINARY: return e->u.binary.op == BIN_ADD && e->type && type_is_str(e->type);
+    default:        return false;
+    }
+}
+
+static void mark_append_reuse(Expr *value, Expr *target) {
+    if (!value || !target || value->kind != EX_BINARY || value->u.binary.op != BIN_ADD)
+        return;
+    if (!value->type || !type_is_str(value->type)) return;
+    Expr *lhs = value->u.binary.l;
+    if (target->kind == EX_IDENT && lhs->kind == EX_IDENT &&
+        target->sym && lhs->sym == target->sym)
+        value->append_owned = true;
+}
+
+static void own_transfer_from_expr(Expr *e) {
+    if (e && e->kind == EX_IDENT && e->sym && e->sym->owns) {
+        e->sym->owns = false;
+        e->sym->moved = true;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -68,35 +110,35 @@ static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Lo
 /* ------------------------------------------------------------------ */
 
 FnDecl *sem_find_fn(Sem *s, const char *qualname) {
-    for (size_t i = 0; i < s->nfns; i++)
-        if (!strcmp(s->fns[i]->qualname, qualname)) return s->fns[i];
-    return NULL;
+    return (FnDecl *)strmap_get_cstr(&s->fn_map, qualname);
 }
 
 StructDecl *sem_find_struct(Sem *s, const char *name) {
-    for (size_t i = 0; i < s->nstructs; i++) {
-        if (!strcmp(s->structs[i]->name, name)) return s->structs[i];
-        if (s->structs[i]->qualname && !strcmp(s->structs[i]->qualname, name)) return s->structs[i];
-    }
-    return NULL;
+    return (StructDecl *)strmap_get_cstr(&s->struct_map, name);
 }
 
 static void register_fn(Sem *s, FnDecl *fd) {
-    if (sem_find_fn(s, fd->qualname)) {
-        FnDecl *other = sem_find_fn(s, fd->qualname);
+    FnDecl *other = sem_find_fn(s, fd->qualname);
+    if (other) {
         diag_error(s->diag, fd->loc, "duplicate function '%s'", fd->qualname);
         diag_hint(s->diag, "first declared at %s:%d:%d",
                   other->loc.file ? other->loc.file : "?", other->loc.line, other->loc.col);
         return;
     }
-    s->fns = (FnDecl **)arena_resize(s->arena, s->fns, s->nfns * sizeof(FnDecl *),
-                                     (s->nfns + 1) * sizeof(FnDecl *));
+    if (s->nfns == s->fns_cap) {
+        size_t ncap = s->fns_cap ? s->fns_cap * 2 : 32;
+        FnDecl **nf = (FnDecl **)arena_alloc(s->arena, ncap * sizeof(FnDecl *));
+        if (s->nfns) memcpy(nf, s->fns, s->nfns * sizeof(FnDecl *));
+        s->fns = nf;
+        s->fns_cap = ncap;
+    }
     s->fns[s->nfns++] = fd;
+    strmap_put(&s->fn_map, fd->qualname, strlen(fd->qualname), fd);
 }
 
 static void register_struct(Sem *s, StructDecl *sd) {
-    if (sem_find_struct(s, sd->name)) {
-        StructDecl *other = sem_find_struct(s, sd->name);
+    StructDecl *other = sem_find_struct(s, sd->name);
+    if (other) {
         diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->name);
         diag_hint(s->diag, "first declared at %s:%d:%d",
                   other->loc.file ? other->loc.file : "?", other->loc.line, other->loc.col);
@@ -106,15 +148,21 @@ static void register_struct(Sem *s, StructDecl *sd) {
         diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->qualname);
         return;
     }
-    s->structs = (StructDecl **)arena_resize(s->arena, s->structs, s->nstructs * sizeof(StructDecl *),
-                                             (s->nstructs + 1) * sizeof(StructDecl *));
+    if (s->nstructs == s->structs_cap) {
+        size_t ncap = s->structs_cap ? s->structs_cap * 2 : 16;
+        StructDecl **ns = (StructDecl **)arena_alloc(s->arena, ncap * sizeof(StructDecl *));
+        if (s->nstructs) memcpy(ns, s->structs, s->nstructs * sizeof(StructDecl *));
+        s->structs = ns;
+        s->structs_cap = ncap;
+    }
     s->structs[s->nstructs++] = sd;
+    strmap_put(&s->struct_map, sd->name, strlen(sd->name), sd);
+    if (sd->qualname && strcmp(sd->qualname, sd->name) != 0)
+        strmap_put(&s->struct_map, sd->qualname, strlen(sd->qualname), sd);
 }
 
 static bool is_module_name(Sem *s, const char *name) {
-    for (size_t i = 0; i < s->nmodules; i++)
-        if (!strcmp(s->modules[i], name)) return true;
-    return false;
+    return strmap_get_cstr(&s->module_map, name) != NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -310,7 +358,27 @@ static Type *check_builtin_call(Sem *s, Expr *e, int which) {
             diag_error(s->diag, e->loc, "free takes exactly 1 argument, got %d", (int)e->u.call.nargs);
             return ty_void();
         }
-        Type *t = check_expr(s, e->u.call.args[0], NULL);
+        Expr *fa = e->u.call.args[0];
+        VarSym *fv = (fa->kind == EX_IDENT) ? scope_find_local(s->scope, fa->u.ident.name) : NULL;
+        if (fv && s->ownership && !s->in_unsafe) {
+            if (fv->freed) {
+                diag_error(s->diag, fa->loc, "double free of '%s'", fv->name);
+                diag_hint(s->diag, "the value was already freed");
+            } else if (fv->moved) {
+                diag_error(s->diag, fa->loc, "free of moved value '%s'", fv->name);
+            } else if (fv->deferred_free && !s->in_defer) {
+                diag_error(s->diag, fa->loc, "double free of '%s' (already scheduled by defer)", fv->name);
+                diag_hint(s->diag, "remove one of the frees");
+            }
+        }
+        bool saved_free = s->in_free;
+        s->in_free = true;
+        Type *t = check_expr(s, fa, NULL);
+        s->in_free = saved_free;
+        if (fv && s->ownership && !s->in_unsafe) {
+            if (s->in_defer) fv->deferred_free = true;
+            else { fv->freed = true; fv->owns = false; fv->deferred_free = false; }
+        }
         if (!t) return ty_void();
         if (!type_is_ptr(t) && !type_is_str(t)) {
             diag_error(s->diag, e->u.call.args[0]->loc,
@@ -622,7 +690,7 @@ static Type *check_cast(Sem *s, Expr *e, Type *expected) {
     bool ok = (type_is_numeric(from) || type_is_bool(from)) &&
               (type_is_numeric(to) || type_is_bool(to));
     if (!ok) {
-        diag_error(s->diag, e->loc, "cannot cast %s to %s (only numeric casts are supported in v0.0.1)",
+        diag_error(s->diag, e->loc, "cannot cast %s to %s (only numeric casts are supported in v0.0.2)",
                    type_name(from), type_name(to));
         return NULL;
     }
@@ -645,6 +713,19 @@ static Type *check_addr(Sem *s, Expr *e, Type *expected) {
         diag_error(s->diag, e->loc, "cannot take '&mut' of an immutable value");
         diag_hint(s->diag, "declare the value with 'mut' or use a non-mut '&' borrow");
         return NULL;
+    }
+    if (s->ownership && !s->in_unsafe && e->u.addr.e->kind == EX_IDENT) {
+        VarSym *v = e->u.addr.e->sym;
+        if (v) {
+            if (e->u.addr.is_mut && (v->mut_borrowed || v->imm_borrowed)) {
+                diag_error(s->diag, e->loc, "cannot take '&mut %s': the value is already borrowed", v->name);
+                diag_hint(s->diag, "end the earlier borrow before taking a mutable one");
+            } else if (!e->u.addr.is_mut && v->mut_borrowed) {
+                diag_error(s->diag, e->loc, "cannot borrow '%s' immutably while it is mutably borrowed", v->name);
+            }
+            if (e->u.addr.is_mut) v->mut_borrowed = true;
+            else v->imm_borrowed = true;
+        }
     }
     return ty_ptr(s->arena, inner, e->u.addr.is_mut);
 }
@@ -767,7 +848,7 @@ static Type *check_binary(Sem *s, Expr *e, Type *expected) {
             return NULL;
         }
         if (op == BIN_MOD) {
-            diag_error(s->diag, e->loc, "'%%' is not defined for floats in v0.0.1");
+            diag_error(s->diag, e->loc, "'%%' is not defined for floats in v0.0.2");
             return NULL;
         }
         if (cmp_op || eq_op) return ty_bool();
@@ -792,7 +873,10 @@ static Type *check_expr_inner(Sem *s, Expr *e, Type *expected);
 
 static Type *check_expr(Sem *s, Expr *e, Type *expected) {
     Type *t = check_expr_inner(s, e, expected);
-    if (t) e->type = t;
+    if (t) {
+        e->type = t;
+        e->owns_value = expr_is_owning(e);
+    }
     return t;
 }
 
@@ -817,6 +901,17 @@ static Type *check_expr_inner(Sem *s, Expr *e, Type *expected) {
         e->sym = v;
         e->is_lvalue = true;
         e->is_mut_lvalue = v->is_mut;
+        if (s->ownership && !s->in_unsafe && !s->in_free && !s->in_assign_target) {
+            if (v->freed) {
+                diag_error(s->diag, e->loc, "use of '%s' after it was freed", v->name);
+                diag_hint(s->diag, "remove the earlier free(), or use a new allocation");
+            } else if (v->moved) {
+                diag_error(s->diag, e->loc, "use of moved value '%s'", v->name);
+                diag_hint(s->diag, "ownership was transferred earlier; use a borrow or a new allocation");
+            } else if (v->mut_borrowed) {
+                diag_error(s->diag, e->loc, "cannot use '%s' while it is mutably borrowed", v->name);
+            }
+        }
         return v->ty;
     }
     case EX_BINARY: return check_binary(s, e, expected);
@@ -884,7 +979,7 @@ static void check_var_decl(Sem *s, Stmt *st) {
     }
     if (!st->u.var.init) {
         diag_error(s->diag, st->loc, "variable '%s' must be initialized at declaration", st->u.var.name);
-        diag_hint(s->diag, "v0.0.1 has no uninitialized variables; use `let x: T = value;`");
+        diag_hint(s->diag, "v0.0.2 has no uninitialized variables; use `let x: T = value;`");
         return;
     }
     Type *it = check_expr(s, st->u.var.init, annotated);
@@ -901,11 +996,19 @@ static void check_var_decl(Sem *s, Stmt *st) {
     }
     Type *final = annotated ? annotated : it;
     st->u.var.sym = scope_declare(s, st->u.var.name, final, st->u.var.is_mut, st->loc, false);
+    if (st->u.var.sym && s->ownership && !s->in_unsafe) {
+        bool owning = expr_is_owning(st->u.var.init);
+        if (owning) own_transfer_from_expr(st->u.var.init);
+        st->u.var.sym->owns = owning;
+    }
 }
 
 static void check_assign(Sem *s, Stmt *st) {
     Expr *target = st->u.assign.target;
+    bool saved_target = s->in_assign_target;
+    s->in_assign_target = true;
     Type *tt = check_expr(s, target, NULL);
+    s->in_assign_target = saved_target;
     if (!tt) return;
     if (!target->is_lvalue) {
         diag_error(s->diag, target->loc, "left side of assignment is not assignable");
@@ -920,6 +1023,17 @@ static void check_assign(Sem *s, Stmt *st) {
     if (!vt) return;
     if (!type_eq(tt, vt)) {
         diag_error(s->diag, st->loc, "assigning %s to a target of type %s", type_name(vt), type_name(tt));
+    }
+    if (s->ownership && !s->in_unsafe) {
+        mark_append_reuse(st->u.assign.value, target);
+        bool owning = expr_is_owning(st->u.assign.value);
+        if (owning) own_transfer_from_expr(st->u.assign.value);
+        if (target->kind == EX_IDENT && target->sym) {
+            target->sym->owns = owning;
+            target->sym->freed = false;
+            target->sym->moved = false;
+            target->sym->deferred_free = false;
+        }
     }
 }
 
@@ -938,7 +1052,12 @@ static void check_compound_assign(Sem *s, Stmt *st) {
     Type *vt = check_expr(s, st->u.compound.value, tt);
     if (!vt) return;
     BinOp op = st->u.compound.op;
-    if (type_is_str(tt) && op == BIN_ADD && type_is_str(vt)) return;   /* s += t */
+    if (type_is_str(tt) && op == BIN_ADD && type_is_str(vt)) {
+        if (s->ownership && !s->in_unsafe && target->kind == EX_IDENT &&
+            target->sym)
+            st->u.compound.append_owned = true;
+        return;   /* s += t */
+    }
     if (type_is_integer(tt) && type_eq(tt, vt)) return;
     if (type_is_float(tt) && type_eq(tt, vt)) return;
     diag_error(s->diag, st->loc, "operator '%s=' is not defined for %s and %s",
@@ -1030,10 +1149,20 @@ static void check_return(Sem *s, Stmt *st) {
         diag_error(s->diag, st->u.ret_expr->loc, "returning %s from a function declared to return %s",
                    type_name(vt), type_name(rt));
     }
+    if (s->ownership && !s->in_unsafe) {
+        Expr *re = st->u.ret_expr;
+        if (re->kind == EX_ADDR && re->u.addr.e->kind == EX_IDENT) {
+            diag_error(s->diag, re->loc, "returning a reference to local value '%s'",
+                       re->u.addr.e->u.ident.name);
+            diag_hint(s->diag, "return an owned allocation, or take a pointer parameter");
+        }
+        own_transfer_from_expr(re);
+    }
 }
 
 static void check_stmt(Sem *s, Stmt *st) {
     if (!st) return;
+    if (s->ownership) own_clear_borrows(s);
     switch (st->kind) {
     case ST_VAR: check_var_decl(s, st); break;
     case ST_ASSIGN: check_assign(s, st); break;
@@ -1050,9 +1179,13 @@ static void check_stmt(Sem *s, Stmt *st) {
         if (s->loop_depth == 0)
             diag_error(s->diag, st->loc, "'continue' outside of a loop");
         break;
-    case ST_DEFER:
+    case ST_DEFER: {
+        bool saved = s->in_defer;
+        s->in_defer = true;
         check_stmt(s, st->u.defer_stmt);
+        s->in_defer = saved;
         break;
+    }
     case ST_UNSAFE: {
         bool saved = s->in_unsafe;
         s->in_unsafe = true;
@@ -1079,6 +1212,8 @@ static void check_stmt(Sem *s, Stmt *st) {
 /* ------------------------------------------------------------------ */
 
 static void check_fn_body(Sem *s, FnDecl *fd) {
+    if (!s->scratch) s->scratch = arena_create();
+    else arena_reset(s->scratch);
     s->cur_fn = fd;
     s->in_unsafe = false;
     s->loop_depth = 0;
@@ -1100,7 +1235,22 @@ static void check_fn_body(Sem *s, FnDecl *fd) {
                    fd->name, type_name(fd->ret));
         diag_hint(s->diag, "add a `return` statement, or an `else` branch that returns");
     }
+    Scope *fnscope = s->scope;
     scope_pop(s);
+    if (s->ownership) {
+        if (fnscope) {
+            for (size_t i = 0; i < fnscope->vars.count; i++) {
+                VarSym *v = (VarSym *)fnscope->vars.items[i];
+                if (v->deferred_free && v->freed) {
+                    diag_error(s->diag, v->loc, "value '%s' is freed both explicitly and by defer", v->name);
+                } else if (v->owns && !v->freed && !v->moved && !v->deferred_free) {
+                    diag_warn(s->diag, v->loc, "owned value '%s' is never freed", v->name);
+                    diag_hint(s->diag, "add free(%s) or defer free(%s)", v->name, v->name);
+                }
+                if (v->deferred_free) v->freed = true;
+            }
+        }
+    }
     s->cur_fn = NULL;
 }
 
@@ -1108,7 +1258,20 @@ static void check_fn_body(Sem *s, FnDecl *fd) {
 /* Driver                                                                */
 /* ------------------------------------------------------------------ */
 
-static void register_module(Sem *s, Module *m) {
+Sem *sem_new(Arena *arena, Diag *diag, Program *prog, ModuleLoader *mods) {
+    Sem *s = (Sem *)arena_calloc(arena, sizeof(Sem));
+    s->arena = arena;
+    s->diag = diag;
+    s->prog = prog;
+    s->mods = mods;
+    strmap_init(&s->fn_map, arena);
+    strmap_init(&s->struct_map, arena);
+    strmap_init(&s->module_map, arena);
+    s->ownership = true;
+    return s;
+}
+
+void sem_register_module(Sem *s, Module *m) {
     for (size_t i = 0; i < m->nfns; i++) {
         FnDecl *fd = m->fns[i];
         /* extern decls in std modules use a fixed symbol: zag_<mod>_<fn> */
@@ -1117,10 +1280,52 @@ static void register_module(Sem *s, Module *m) {
     }
     for (size_t i = 0; i < m->nstructs; i++)
         register_struct(s, m->structs[i]);
+
+    if (s->nmodules == s->modules_cap) {
+        size_t ncap = s->modules_cap ? s->modules_cap * 2 : 16;
+        const char **nm = (const char **)arena_alloc(s->arena, ncap * sizeof(const char *));
+        if (s->nmodules) memcpy(nm, s->modules, s->nmodules * sizeof(const char *));
+        s->modules = nm;
+        s->modules_cap = ncap;
+    }
+    s->modules[s->nmodules++] = m->name;
+    strmap_put(&s->module_map, m->name, strlen(m->name), (void *)1);
 }
 
-static void register_main_decls(Sem *s) {
-    Program *prog = s->prog;
+void sem_resolve_module(Sem *s, Module *m) {
+    for (size_t i = 0; i < m->nstructs; i++)
+        resolve_struct_decl(s, m->structs[i]);
+    for (size_t i = 0; i < m->nfns; i++) {
+        FnDecl *fd = m->fns[i];
+        for (size_t j = 0; j < fd->nparams; j++) {
+            Type *r = resolve_type(s, fd->params[j]->ty, NULL);
+            if (r) fd->params[j]->ty = r;
+        }
+        Type *r = resolve_type(s, fd->ret, NULL);
+        if (r) fd->ret = r;
+    }
+}
+
+void sem_register_root(Sem *s, Module *m) {
+    for (size_t i = 0; i < m->nfns; i++) {
+        FnDecl *fd = m->fns[i];
+        fd->qualname = fd->name;
+        if (fd->is_extern) {
+            diag_error(s->diag, fd->loc,
+                       "'extern fn' declarations are only allowed inside standard-library modules");
+            continue;
+        }
+        fd->symbol = !strcmp(fd->name, "main") ? "main" : arena_sprintf(s->arena, "zagfn_%s", fd->name);
+        register_fn(s, fd);
+    }
+    for (size_t i = 0; i < m->nstructs; i++) {
+        StructDecl *sd = m->structs[i];
+        sd->qualname = sd->name;
+        register_struct(s, sd);
+    }
+}
+
+void sem_register_program(Sem *s, Program *prog) {
     for (size_t i = 0; i < prog->ndecls; i++) {
         Decl *d = prog->decls[i];
         if (d->kind == DECL_FN) {
@@ -1141,12 +1346,9 @@ static void register_main_decls(Sem *s) {
     }
 }
 
-static void resolve_all_structs(Sem *s) {
+void sem_resolve_types(Sem *s) {
     for (size_t i = 0; i < s->nstructs; i++)
         resolve_struct_decl(s, s->structs[i]);
-}
-
-static void resolve_fn_sigs(Sem *s) {
     for (size_t i = 0; i < s->nfns; i++) {
         FnDecl *fd = s->fns[i];
         for (size_t j = 0; j < fd->nparams; j++) {
@@ -1158,12 +1360,65 @@ static void resolve_fn_sigs(Sem *s) {
     }
 }
 
+void sem_resolve_ast(Sem *s, Program *p) {
+    for (size_t i = 0; i < p->ndecls; i++) {
+        Decl *d = p->decls[i];
+        if (d->kind == DECL_STRUCT) {
+            resolve_struct_decl(s, d->u.st);
+        } else if (d->kind == DECL_FN) {
+            FnDecl *fd = d->u.fn;
+            for (size_t j = 0; j < fd->nparams; j++) {
+                Type *r = resolve_type(s, fd->params[j]->ty, NULL);
+                if (r) fd->params[j]->ty = r;
+            }
+            Type *r = resolve_type(s, fd->ret, NULL);
+            if (r) fd->ret = r;
+        }
+    }
+}
+
+void sem_validate_entry(Sem *s) {
+    FnDecl *main_fn = sem_find_fn(s, "main");
+    const char *file = s->prog ? s->prog->filename : NULL;
+    if (!main_fn) {
+        diag_error_file(s->diag, file ? file : "<program>", 1, 1,
+                        "no 'main' function found in '%s'", file ? file : "<program>");
+        diag_hint(s->diag, "an executable program needs `fn main() -> i32 { ... }`");
+        return;
+    }
+    if (main_fn->nparams != 0)
+        diag_error(s->diag, main_fn->loc, "'main' must not take parameters");
+    if (!(main_fn->ret->kind == TY_INT && main_fn->ret->bits == 32 && main_fn->ret->is_signed) &&
+        !type_is_void(main_fn->ret)) {
+        diag_error(s->diag, main_fn->loc,
+                   "'main' must return i32 (or void); found %s", type_name(main_fn->ret));
+    }
+    main_fn->is_entry = true;
+}
+
+void sem_check_module_bodies(Sem *s, Module *m) {
+    for (size_t i = 0; i < m->nfns; i++) {
+        FnDecl *fd = m->fns[i];
+        if (!fd->body || fd->analyzed) continue;
+        fd->analyzed = true;
+        check_fn_body(s, fd);
+    }
+    m->body_checked = true;
+}
+
+void sem_check_program_bodies(Sem *s, Program *prog) {
+    for (size_t i = 0; i < prog->ndecls; i++) {
+        Decl *d = prog->decls[i];
+        if (d->kind != DECL_FN) continue;
+        FnDecl *fd = d->u.fn;
+        if (!fd->body || fd->analyzed) continue;
+        fd->analyzed = true;
+        check_fn_body(s, fd);
+    }
+}
+
 int sem_analyze(Arena *arena, Program *prog, ModuleLoader *mods, Diag *diag) {
-    Sem *s = (Sem *)arena_calloc(arena, sizeof(Sem));
-    s->arena = arena;
-    s->diag = diag;
-    s->prog = prog;
-    s->mods = mods;
+    Sem *s = sem_new(arena, diag, prog, mods);
 
     /* phase 1a: resolve imports; mod_import recursively loads the whole
      * import graph with cycle detection */
@@ -1173,46 +1428,22 @@ int sem_analyze(Arena *arena, Program *prog, ModuleLoader *mods, Diag *diag) {
         mod_import(mods, d->u.im->module, d->u.im->loc);
     }
     /* register every loaded module (direct and transitive) */
-    for (size_t i = 0; i < mods->nloaded; i++) {
-        Module *m = mods->loaded[i];
-        register_module(s, m);
-        s->modules = (const char **)arena_resize(arena, (void **)s->modules,
-                                                 s->nmodules * sizeof(const char *),
-                                                 (s->nmodules + 1) * sizeof(const char *));
-        s->modules[s->nmodules++] = m->name;
-    }
+    for (size_t i = 0; i < mods->nloaded; i++)
+        sem_register_module(s, mods->loaded[i]);
 
     /* phase 1b: main-file declarations */
-    register_main_decls(s);
+    sem_register_program(s, prog);
 
     /* phase 2: types */
-    resolve_all_structs(s);
-    resolve_fn_sigs(s);
+    sem_resolve_types(s);
 
     /* main() entry point validation */
-    FnDecl *main_fn = sem_find_fn(s, "main");
-    if (!main_fn) {
-        diag_error_file(diag, prog->filename, 1, 1, "no 'main' function found in '%s'", prog->filename);
-        diag_hint(diag, "an executable program needs `fn main() -> i32 { ... }`");
-    } else {
-        if (main_fn->nparams != 0) {
-            diag_error(diag, main_fn->loc, "'main' must not take parameters");
-        }
-        if (!(main_fn->ret->kind == TY_INT && main_fn->ret->bits == 32 && main_fn->ret->is_signed) &&
-            !type_is_void(main_fn->ret)) {
-            diag_error(diag, main_fn->loc,
-                       "'main' must return i32 (or void); found %s", type_name(main_fn->ret));
-        }
-        main_fn->is_entry = true;
-    }
+    sem_validate_entry(s);
 
     /* phase 3: function bodies (extern fns have none) */
-    for (size_t i = 0; i < s->nfns; i++) {
-        FnDecl *fd = s->fns[i];
-        if (!fd->body || fd->analyzed) continue;
-        fd->analyzed = true;
-        check_fn_body(s, fd);
-    }
+    for (size_t i = 0; i < mods->nloaded; i++)
+        sem_check_module_bodies(s, mods->loaded[i]);
+    sem_check_program_bodies(s, prog);
 
     return diag_has_errors(diag) ? 1 : 0;
 }

@@ -1,4 +1,4 @@
-# Cross Compilation — v0.0.1
+# Cross Compilation — v0.0.2
 
 ## Supported targets
 
@@ -68,6 +68,6 @@ links with the host C driver. Cross build = any other triple: object
 emission works, linking requires the target toolchain, and the runtime C
 sources are compiled by the same target-capable driver at link time.
 
-This distinction is deliberate and stated plainly: v0.0.1 does **not**
+This distinction is deliberate and stated plainly: v0.0.2 does **not**
 claim all six targets build runnable binaries on every host without the
 corresponding toolchains.

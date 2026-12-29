@@ -26,7 +26,7 @@ struct ArenaChunk {
 static char *chunk_data(ArenaChunk *c) { return (char *)c + sizeof(ArenaChunk); }
 
 static ArenaChunk *chunk_new(size_t want) {
-    size_t cap = want > ARENA_CHUNK_MIN ? want + sizeof(ArenaChunk) : ARENA_CHUNK_MIN;
+    size_t cap = sizeof(ArenaChunk) + want;
     ArenaChunk *c = (ArenaChunk *)malloc(cap);
     if (!c) {
         fprintf(stderr, "zag: out of memory allocating arena chunk of %zu bytes\n", cap);
@@ -34,7 +34,7 @@ static ArenaChunk *chunk_new(size_t want) {
     }
     c->next = NULL;
     c->used = 0;
-    c->cap = cap - sizeof(ArenaChunk);
+    c->cap = want;
     return c;
 }
 
@@ -58,40 +58,37 @@ void arena_destroy(Arena *a) {
     free(a);
 }
 
+void arena_reset(Arena *a) {
+    if (!a) return;
+    ArenaChunk *keep = NULL;
+    ArenaChunk *c = a->chunks;
+    if (c && c->cap == ARENA_CHUNK_MIN) {
+        keep = c;
+        c = c->next;
+        keep->next = NULL;
+        keep->used = 0;
+    }
+    while (c) {
+        ArenaChunk *n = c->next;
+        free(c);
+        c = n;
+    }
+    a->chunks = keep;
+    a->total = 0;
+}
+
 void *arena_alloc(Arena *a, size_t n) {
     n = (n + 15) & ~(size_t)15;   /* keep 16-byte alignment */
     ArenaChunk *c = a->chunks;
-    if (c && c->used + n <= c->cap) {
-        void *p = chunk_data(c) + c->used;
-        c->used += n;
-        a->total += n;
-        return p;
-    }
-    if (c && n <= c->cap && c->used + n > c->cap) {
-        /* doesn't fit in the current chunk; allocate a new one */
-        ArenaChunk *nc = chunk_new(n);
+    if (!c || c->used + n > c->cap) {
+        size_t want = n > ARENA_CHUNK_MIN ? n : ARENA_CHUNK_MIN;
+        ArenaChunk *nc = chunk_new(want);
         nc->next = a->chunks;
         a->chunks = nc;
-        void *p = chunk_data(nc);
-        nc->used = n;
-        a->total += n;
-        return p;
+        c = nc;
     }
-    if (!c) {
-        ArenaChunk *nc = chunk_new(n > ARENA_CHUNK_MIN - sizeof(ArenaChunk) ? n : ARENA_CHUNK_MIN);
-        nc->next = NULL;
-        a->chunks = nc;
-        void *p = chunk_data(nc);
-        nc->used = n;
-        a->total += n;
-        return p;
-    }
-    /* unreachable in practice */
-    ArenaChunk *nc = chunk_new(n);
-    nc->next = a->chunks;
-    a->chunks = nc;
-    void *p = chunk_data(nc);
-    nc->used = n;
+    void *p = chunk_data(c) + c->used;
+    c->used += n;
     a->total += n;
     return p;
 }
@@ -138,6 +135,171 @@ char *arena_sprintf(Arena *a, const char *fmt, ...) {
     vsnprintf(buf, (size_t)need + 1, fmt, ap2);
     va_end(ap2);
     return buf;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hashing                                                              */
+/* ------------------------------------------------------------------ */
+
+static inline uint64_t rotl64(uint64_t x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static inline uint64_t read64(const unsigned char *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+uint64_t zag_hash_mix(uint64_t h, uint64_t v) {
+    h ^= v * 0x9E3779B97F4A7C15ull;
+    h = rotl64(h, 27) * 5 + 0x52DCE729ull;
+    return h;
+}
+
+uint64_t zag_hash64(const void *data, size_t len) {
+    /* Four independent 64-bit lanes keep the dependency chain short; this is
+     * a non-cryptographic content hash used for cache keys. */
+    const unsigned char *p = (const unsigned char *)data;
+    size_t total = len;
+    uint64_t a = 0x9E3779B97F4A7C15ull;
+    uint64_t b = 0xC2B2AE3D27D4EB4Full;
+    uint64_t c = 0x165667B19E3779F9ull;
+    uint64_t d = 0x27D4EB2F165667C5ull;
+    while (len >= 32) {
+        a = rotl64(a ^ read64(p), 31) * 0x9E3779B185EBCA87ull;
+        b = rotl64(b ^ read64(p + 8), 29) * 0xC2B2AE3D27D4EB4Full;
+        c = rotl64(c ^ read64(p + 16), 27) * 0x165667B19E3779F9ull;
+        d = rotl64(d ^ read64(p + 24), 25) * 0x27D4EB2F165667C5ull;
+        p += 32;
+        len -= 32;
+    }
+    uint64_t h = a ^ rotl64(b, 17) ^ rotl64(c, 33) ^ rotl64(d, 49);
+    while (len >= 8) {
+        h = rotl64(h ^ read64(p), 31) * 0x9E3779B185EBCA87ull;
+        p += 8;
+        len -= 8;
+    }
+    if (len) {
+        uint64_t k = 0;
+        memcpy(&k, p, len);
+        h ^= k;
+        h *= 0x9E3779B185EBCA87ull;
+    }
+    h ^= (uint64_t)total * 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 33;
+    return h;
+}
+
+/* ------------------------------------------------------------------ */
+/* String interning                                                     */
+/* ------------------------------------------------------------------ */
+
+char *arena_intern(Arena *a, const char *s, size_t n) {
+    StrMap *m = (StrMap *)a->intern;
+    if (!m) {
+        m = (StrMap *)arena_calloc(a, sizeof(StrMap));
+        strmap_init(m, a);
+        a->intern = m;
+    }
+    void *hit = strmap_get(m, s, n);
+    if (hit) return (char *)hit;
+    char *copy = arena_strndup(a, s, n);
+    strmap_put(m, copy, n, copy);
+    return copy;
+}
+
+/* ------------------------------------------------------------------ */
+/* StrMap                                                               */
+/* ------------------------------------------------------------------ */
+
+static void strmap_rehash(StrMap *m, size_t ncap) {
+    StrMapSlot *old = m->slots;
+    size_t oldcap = m->cap;
+    m->slots = (StrMapSlot *)arena_calloc(m->arena, ncap * sizeof(StrMapSlot));
+    m->cap = ncap;
+    m->count = 0;
+    for (size_t i = 0; i < oldcap; i++) {
+        if (!old[i].key) continue;
+        size_t j = old[i].hash & (ncap - 1);
+        while (m->slots[j].key) j = (j + 1) & (ncap - 1);
+        m->slots[j] = old[i];
+        m->count++;
+    }
+}
+
+void strmap_init(StrMap *m, Arena *arena) {
+    memset(m, 0, sizeof *m);
+    m->arena = arena;
+}
+
+void *strmap_get(StrMap *m, const char *key, size_t klen) {
+    if (!m->cap) return NULL;
+    uint64_t h = zag_hash64(key, klen);
+    size_t i = h & (m->cap - 1);
+    for (;;) {
+        StrMapSlot *s = &m->slots[i];
+        if (!s->key) return NULL;
+        if (s->hash == h && s->klen == klen && memcmp(s->key, key, klen) == 0)
+            return s->val;
+        i = (i + 1) & (m->cap - 1);
+    }
+}
+
+void *strmap_get_cstr(StrMap *m, const char *key) {
+    return strmap_get(m, key, strlen(key));
+}
+
+bool strmap_put(StrMap *m, const char *key, size_t klen, void *val) {
+    if (m->cap == 0 || (m->count + 1) * 4 >= m->cap * 3)
+        strmap_rehash(m, m->cap ? m->cap * 2 : 16);
+    uint64_t h = zag_hash64(key, klen);
+    size_t i = h & (m->cap - 1);
+    for (;;) {
+        StrMapSlot *s = &m->slots[i];
+        if (!s->key) {
+            s->key = key;
+            s->klen = klen;
+            s->hash = h;
+            s->val = val;
+            m->count++;
+            return true;
+        }
+        if (s->hash == h && s->klen == klen && memcmp(s->key, key, klen) == 0)
+            return false;
+        i = (i + 1) & (m->cap - 1);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Vec                                                                  */
+/* ------------------------------------------------------------------ */
+
+void vec_init(Vec *v, Arena *arena, size_t item_size) {
+    v->items = NULL;
+    v->count = 0;
+    v->cap = 0;
+    v->item_size = item_size;
+    v->arena = arena;
+}
+
+void vec_reserve(Vec *v, size_t want) {
+    if (want <= v->cap) return;
+    size_t ncap = v->cap ? v->cap : 8;
+    while (ncap < want) ncap *= 2;
+    void *ni = arena_alloc(v->arena, ncap * v->item_size);
+    if (v->count) memcpy(ni, v->items, v->count * v->item_size);
+    v->items = ni;
+    v->cap = ncap;
+}
+
+void *vec_push(Vec *v) {
+    vec_reserve(v, v->count + 1);
+    return (char *)v->items + (v->count++) * v->item_size;
 }
 
 /* ------------------------------------------------------------------ */
@@ -256,6 +418,62 @@ int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *ou
     *out_len = (size_t)n;
     return 0;
 }
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+
+int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
+    static _Thread_local unsigned char *buf;
+    static _Thread_local size_t cap;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); return -1; }
+    size_t n = (size_t)st.st_size;
+    if (n > cap) {
+        unsigned char *nb = (unsigned char *)realloc(buf, n ? n : 1);
+        if (!nb) { close(fd); return -1; }
+        buf = nb;
+        cap = n ? n : 1;
+    }
+    size_t off = 0;
+    while (off < n) {
+        ssize_t got = read(fd, buf + off, n - off);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (got == 0) break;
+        off += (size_t)got;
+    }
+    close(fd);
+    if (off != n) return -1;
+    *out_hash = zag_hash64(buf, n);
+    if (out_size) *out_size = n;
+    return 0;
+}
+#else
+int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long n = ftell(f);
+    if (n < 0) { fclose(f); return -1; }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) { free(buf); return -1; }
+    *out_hash = zag_hash64(buf, (size_t)n);
+    if (out_size) *out_size = (size_t)n;
+    free(buf);
+    return 0;
+}
+#endif
 
 int write_entire_file(const char *path, const char *data, size_t len) {
     FILE *f = fopen(path, "wb");
