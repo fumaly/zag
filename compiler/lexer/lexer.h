@@ -53,6 +53,7 @@ typedef struct {
 typedef struct {
     Token *toks;
     size_t count;
+    size_t cap;
 } TokList;
 
 /* Tokenizes `src` (of `len` bytes, NUL-terminated) as file `filename`.

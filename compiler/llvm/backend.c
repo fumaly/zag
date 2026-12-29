@@ -31,14 +31,10 @@ typedef struct {
     LLVMBuilderRef b;
     LLVMTargetDataRef dl;
     const BackendOptions *opts;
-    /* struct type cache */
-    StructDecl **sd_keys;
-    LLVMTypeRef *sd_vals;
-    size_t sd_count;
-    /* extern fn cache */
-    FnDecl **ef_keys;
-    LLVMValueRef *ef_vals;
-    size_t ef_count;
+    /* struct type cache: qualname -> LLVMTypeRef */
+    StrMap sd_cache;
+    /* extern fn cache: symbol -> LLVMValueRef */
+    StrMap ef_cache;
     int str_global_seq;
     /* current function state */
     LLVMValueRef cur_fn;
@@ -81,18 +77,11 @@ static LLVMTypeRef lower_str_type(Bk *bk) {
 }
 
 static LLVMTypeRef lower_struct(Bk *bk, StructDecl *sd) {
-    for (size_t i = 0; i < bk->sd_count; i++)
-        if (bk->sd_keys[i] == sd) return bk->sd_vals[i];
-    LLVMTypeRef named = LLVMStructCreateNamed(bk->ctx, sd->qualname ? sd->qualname : sd->name);
-    bk->sd_keys = (StructDecl **)arena_resize(bk->arena, bk->sd_keys,
-                                              bk->sd_count * sizeof(StructDecl *),
-                                              (bk->sd_count + 1) * sizeof(StructDecl *));
-    bk->sd_vals = (LLVMTypeRef *)arena_resize(bk->arena, bk->sd_vals,
-                                              bk->sd_count * sizeof(LLVMTypeRef),
-                                              (bk->sd_count + 1) * sizeof(LLVMTypeRef));
-    bk->sd_keys[bk->sd_count] = sd;
-    bk->sd_vals[bk->sd_count] = named;
-    bk->sd_count++;
+    const char *key = sd->qualname ? sd->qualname : sd->name;
+    LLVMTypeRef cached = (LLVMTypeRef)strmap_get_cstr(&bk->sd_cache, key);
+    if (cached) return cached;
+    LLVMTypeRef named = LLVMStructCreateNamed(bk->ctx, key);
+    strmap_put(&bk->sd_cache, key, strlen(key), named);
 
     /* body (fields in declaration order) */
     if (sd->nfields > 0) {
@@ -155,28 +144,14 @@ static LLVMTypeRef extern_fn_type(Bk *bk, FnDecl *fd) {
 }
 
 static LLVMValueRef ensure_extern_fn(Bk *bk, FnDecl *fd) {
-    for (size_t i = 0; i < bk->ef_count; i++)
-        if (bk->ef_keys[i] == fd) return bk->ef_vals[i];
-    LLVMValueRef existing = LLVMGetNamedFunction(bk->mod, fd->symbol);
-    if (existing) {
-        bk->ef_keys = (FnDecl **)arena_resize(bk->arena, bk->ef_keys, bk->ef_count * sizeof(FnDecl *),
-                                              (bk->ef_count + 1) * sizeof(FnDecl *));
-        bk->ef_vals = (LLVMValueRef *)arena_resize(bk->arena, bk->ef_vals, bk->ef_count * sizeof(LLVMValueRef),
-                                                   (bk->ef_count + 1) * sizeof(LLVMValueRef));
-        bk->ef_keys[bk->ef_count] = fd;
-        bk->ef_vals[bk->ef_count] = existing;
-        bk->ef_count++;
-        return existing;
+    LLVMValueRef cached = (LLVMValueRef)strmap_get_cstr(&bk->ef_cache, fd->symbol);
+    if (cached) return cached;
+    LLVMValueRef fn = LLVMGetNamedFunction(bk->mod, fd->symbol);
+    if (!fn) {
+        LLVMTypeRef fnty = extern_fn_type(bk, fd);
+        fn = LLVMAddFunction(bk->mod, fd->symbol, fnty);
     }
-    LLVMTypeRef fnty = extern_fn_type(bk, fd);
-    LLVMValueRef fn = LLVMAddFunction(bk->mod, fd->symbol, fnty);
-    bk->ef_keys = (FnDecl **)arena_resize(bk->arena, bk->ef_keys, bk->ef_count * sizeof(FnDecl *),
-                                          (bk->ef_count + 1) * sizeof(FnDecl *));
-    bk->ef_vals = (LLVMValueRef *)arena_resize(bk->arena, bk->ef_vals, bk->ef_count * sizeof(LLVMValueRef),
-                                               (bk->ef_count + 1) * sizeof(LLVMValueRef));
-    bk->ef_keys[bk->ef_count] = fd;
-    bk->ef_vals[bk->ef_count] = fn;
-    bk->ef_count++;
+    strmap_put(&bk->ef_cache, fd->symbol, strlen(fd->symbol), fn);
     return fn;
 }
 
@@ -246,6 +221,17 @@ static RtFn rt_str_concat(Bk *bk) {
     pt[3] = ty_i64();
     pt[4] = ty_ptr(bk->arena, ty_i64(), false);   /* out length */
     return rt_fn(bk, "zag_str_concat", pt, 5, ty_ptr(bk->arena, ty_u8(), true));
+}
+
+static RtFn rt_str_concat_owned(Bk *bk) {
+    Type **pt = (Type **)arena_alloc(bk->arena, 6 * sizeof(Type *));
+    pt[0] = ty_ptr(bk->arena, ty_u8(), false);
+    pt[1] = ty_i64();
+    pt[2] = ty_ptr(bk->arena, ty_u8(), false);
+    pt[3] = ty_i64();
+    pt[4] = ty_ptr(bk->arena, ty_i64(), false);
+    pt[5] = ty_bool();
+    return rt_fn(bk, "zag_str_concat_owned", pt, 6, ty_ptr(bk->arena, ty_u8(), true));
 }
 
 static RtFn rt_str_eq(Bk *bk) {
@@ -395,15 +381,26 @@ static LLVMValueRef lower_binop(Bk *bk, ZInstr *i) {
 
     /* string concatenation */
     if (type_is_str(ty) && op == BIN_ADD) {
-        RtFn fn = rt_str_concat(bk);
+        bool reuse = i->append_owned && i->owned_local && i->owned_local->lowered_owned;
+        RtFn fn = reuse ? rt_str_concat_owned(bk) : rt_str_concat(bk);
         LLVMValueRef outlen_alloca = LLVMBuildAlloca(bk->b, ity64(bk), "concatlen");
-        LLVMValueRef args[5];
+        LLVMValueRef args[6];
         args[0] = str_ptr(bk, l);
         args[1] = str_len(bk, l);
         args[2] = str_ptr(bk, r);
         args[3] = str_len(bk, r);
         args[4] = outlen_alloca;
-        LLVMValueRef p = LLVMBuildCall2(bk->b, fn.fnty, fn.fn, args, 5, "concat");
+        unsigned nargs = 5;
+        if (reuse) {
+            LLVMValueRef bit = LLVMBuildLoad2(bk->b, LLVMInt1TypeInContext(bk->ctx),
+                                             (LLVMValueRef)i->owned_local->lowered_owned, "own");
+            args[5] = i1_to_bool(bk, bit);
+            nargs = 6;
+        }
+        LLVMValueRef p = LLVMBuildCall2(bk->b, fn.fnty, fn.fn, args, nargs, "concat");
+        if (reuse)
+            LLVMBuildStore(bk->b, LLVMConstInt(LLVMInt1TypeInContext(bk->ctx), 1, 0),
+                           (LLVMValueRef)i->owned_local->lowered_owned);
         LLVMValueRef len = LLVMBuildLoad2(bk->b, ity64(bk), outlen_alloca, "concat.len");
         return str_make(bk, p, len);
     }
@@ -416,7 +413,7 @@ static LLVMValueRef lower_binop(Bk *bk, ZInstr *i) {
         case BIN_DIV: return LLVMBuildFDiv(bk->b, l, r, "div");
         default: break;
         }
-        bk_diag(bk, "float operator %s is not supported in v0.0.1", binop_name(op));
+        bk_diag(bk, "float operator %s is not supported in v0.0.2", binop_name(op));
         return l;
     }
 
@@ -738,6 +735,11 @@ static void lower_instr(Bk *bk, ZInstr *i) {
     case ZI_BINOP:
         i->result->lowered = (void *)lower_binop(bk, i);
         break;
+    case ZI_OWN_SET:
+        if (i->local && i->local->lowered_owned)
+            LLVMBuildStore(bk->b, LLVMConstInt(LLVMInt1TypeInContext(bk->ctx), i->own_value ? 1 : 0, 0),
+                           (LLVMValueRef)i->local->lowered_owned);
+        break;
     case ZI_CMP:
         i->result->lowered = (void *)lower_cmp(bk, i);
         break;
@@ -923,6 +925,11 @@ static void lower_func(Bk *bk, ZFunc *f) {
         LLVMValueRef alloca = LLVMBuildAlloca(bk->b, lower_type(bk, l->ty), l->name ? l->name : "tmp");
         l->lowered = (void *)alloca;
         bk->slot_by_id[l->id] = alloca;
+        if (l->track_owned) {
+            LLVMValueRef ob = LLVMBuildAlloca(bk->b, LLVMInt1TypeInContext(bk->ctx), "ownbit");
+            LLVMBuildStore(bk->b, LLVMConstInt(LLVMInt1TypeInContext(bk->ctx), 0, 0), ob);
+            l->lowered_owned = (void *)ob;
+        }
     }
 
     /* store incoming parameter values into their slots */
@@ -973,6 +980,8 @@ int backend_compile(Arena *arena, ZModule *zir, Diag *diag, const BackendOptions
 
     Bk bk;
     memset(&bk, 0, sizeof bk);
+    strmap_init(&bk.sd_cache, arena);
+    strmap_init(&bk.ef_cache, arena);
     bk.arena = arena;
     bk.diag = diag;
     bk.opts = opts;

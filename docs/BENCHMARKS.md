@@ -1,72 +1,180 @@
-# Zag v0.0.1 Benchmark Results
+# Benchmark Results — Zag v0.0.2
 
-> Honest measurements, executed on the machine that built the compiler.
-> Nothing here is projected or simulated. Run them yourself with
-> `tests/benchmarks/run.sh`.
+> Measurements from the machine that built this release. Numbers are reported,
+> not projected. Targets are labelled separately.
 
 ## Environment
 
-| Item            | Value                                        |
-| --------------- | -------------------------------------------- |
-| Compiler        | Zag v0.0.1 (LLVM 19.1.1 via LLVM C API)     |
-| C compiler      | gcc (Debian 14.2.0-19)                      |
-| OS              | Linux x86-64 (kernel 5.10.134)               |
-| CPU             | Intel Xeon, 2 cores reported                |
-| Opt level       | `-O2` for both compilers unless noted       |
-| Timing          | best of 3 runs, wall clock, ms              |
+| Item | Value |
+| --- | --- |
+| Compiler | Zag v0.0.2 (LLVM 19.1.1 via the LLVM C API) |
+| C compiler | gcc (Debian 14.2.0-19) 14.2.0 |
+| OS | Linux 6.8.0-1055-gke x86-64 |
+| CPU | AMD EPYC 9B14, 4 vCPUs (2 cores, 2 threads/core) |
+| RAM | 16 GB |
+| Optimization | `-O2` for both Zag and C unless noted |
+| Timing | Median of 5 runs, wall clock; min/max also recorded |
+| Peak RSS | `wait4().ru_maxrss` for the child process |
 
-## Results (`-O2`, best of 3, milliseconds)
+`tests/benchmarks/run.sh` reproduces the runtime workloads;
+`tests/benchmarks/scale.py` reproduces the compile-time scaling table. Each `.zag` file has a matching `.c` file with the same algorithm
+and output.
 
-| Workload            | Algorithm                                  | C     | Zag   |
-| ------------------- | ------------------------------------------ | ----- | ----- |
-| int_arith           | 50,000,000 iterations of `x + i*2 - i%7`   | 41    | 47    |
-| float_arith         | 20,000,000 iterations of `x*1.0000001+0.5` | 35    | 35    |
-| fib                 | recursive `fib(32)`                        | 4     | 7     |
-| calls               | 20,000,000 non-inlined-by-source calls    | 1     | 1     |
-| arrays              | fill + sum 2,500,000 `i64`s via pointer   | 4     | 4     |
-| strings             | 100,000 growing concatenations            | 130   | 1566  |
-| alloc               | 1,000,000 `alloc(64)` / `free` pairs       | 1     | 13    |
+## Runtime performance (`-O2`)
 
-At `-O0` (unoptimized), Zag is competitive or faster on several workloads
-(int_arith 104 vs 110, calls 46 vs 66, fib 11 vs 16, alloc 12 vs 17) because
-LLVM's -O0 codegen is leaner than gcc's -O0.
+| Workload | Algorithm | C (ms) | Zag (ms) | Zag/C |
+| --- | --- | ---: | ---: | ---: |
+| int_arith | 50,000,000 iterations of `x + i*2 - i%7` | 50.32 | 42.48 | 0.84x |
+| float_arith | 20,000,000 iterations of `x*1.0000001+0.5` | 36.31 | 36.34 | 1.00x |
+| fib | recursive `fib(32)` | 3.93 | 6.04 | 1.54x |
+| calls | 20,000,000 calls | 0.64 | 0.74 | 1.16x |
+| arrays | fill + sum 2,500,000 `i64`s | 11.70 | 11.67 | 1.00x |
+| strings | 100,000 growing concatenations | 1.11 | 2.90 | 2.61x |
+| alloc | 1,000,000 `alloc(64)` / `free` pairs | 8.29 | 9.72 | 1.17x |
 
-## Binary sizes
+Peak RSS was 14-20 MB for both compilers on every workload. The `strings`
+comparison uses `realloc` in C, matching Zag's owned-append strategy. The
+`alloc` C benchmark keeps a `volatile` sink derived from the pointer so the
+optimizer cannot delete the loop.
+
+### String growth: v0.0.1 vs v0.0.2
+
+| Implementation | Time | Peak RSS |
+| --- | ---: | ---: |
+| Zag v0.0.1 (`malloc` + copy per append) | 2,916.9 ms | 4,773 MB |
+| Zag v0.0.2 (`zag_str_concat_owned`, `realloc`) | 2.9 ms | 10 MB |
+| C v0.0.2 (`realloc`) | 1.11 ms | 14 MB |
+
+The v0.0.1 number was quadratic and is the reason the benchmark previously
+allocated multiple GB. The fix is asymptotic, not a micro-optimization.
+
+## Binary size
 
 | Workload | C (bytes) | Zag (bytes) |
-| -------- | --------- | ----------- |
-| int_arith | 15,960 | 18,384 |
-| fib       | 15,984 | 18,408 |
-| arrays    | 16,056 | 18,384 |
+| --- | ---: | ---: |
+| int_arith | 15,960 | 18,432 |
+| fib | 15,984 | 18,456 |
+| arrays | 16,056 | 18,432 |
+| strings | 16,112 | 18,432 |
 
-(Zag binaries link the same libc and embed a slightly larger runtime shim.)
+Zag binaries link the same libc and include a small runtime shim.
 
-## Interpretation (honest)
+## Compile-time scaling
 
-- **Compute parity.** On integer, floating-point, and array workloads Zag
-  matches or is within ~15% of gcc at the same optimization level — these are
-  straight LLVM-generated instruction sequences.
-- **Recursion.** gcc's aggressive fib unrolling (partial inlining) beats
-  LLVM's default inline heuristics for this shape; Zag is 1.75x slower here.
-- **`calls` and `alloc` at -O2.** Both compilers optimize these patterns
-  (inlining / allocator behavior); the numbers mostly measure the optimizer,
-  not the language. Recorded as-is for transparency.
-- **String concatenation is the real gap (12x).** Zag v0.0.1 lowers `a + b`
-  on `str` to a runtime call (`zag_str_concat`) which allocates a fresh
-  buffer and copies both operands, and the runtime call is not inlined. The
-  C comparison uses allocation amortization and tuned `memcpy`. Known fix
-  path: emit the concatenation inline with growth-factor amortization;
-  tracked as the top performance item for the next release.
-- **No benchmark was tuned to make Zag look good**: each pair runs the same
-  algorithm, same data sizes, same optimization flag.
+Synthetic projects are generated by `gen_synth.py` as a chain of modules with
+cross-module calls. "Cold" clears the cache; "warm" repeats the same command
+with the cache present.
 
-## Reproducing
+| Project | Modules | Cold check | Cold peak RSS | Warm no-op | Warm peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 lines | 2 | 17.1 ms | 50 MB | 15.5 ms | 49 MB |
+| 10,000 lines | 27 | 26.7 ms | 51 MB | 15.7 ms | 49 MB |
+| 100,000 lines | 276 | 122.5 ms | 89 MB | 19.0 ms | 49 MB |
+| 1,000,000 lines | 2,762 | 1,120.6 ms | 474 MB | 39.3 ms | 50 MB |
+| 3,600,000 lines (40 fn/module) | 11,215 | 4,438.9 ms | 1,779 MB | 97.7 ms | 52 MB |
+| 3,600,000 lines (200 fn/module) | 2,253 | ~4 s | not measured | 37.1 ms | not measured |
+
+Cold time scales roughly linearly with source size. Cold memory is about
+0.5 KB per source line because the full AST and semantic state are live. Warm
+checks use about 50 MB regardless of project size because the manifest fast
+path loads no modules.
+
+## Incremental edits
+
+Measured on the 3.6 M-line projects. "Body edit" changes a constant inside one
+function. "Interface change" adds a function to a module that is imported by
+the rest of the chain.
+
+| Project shape | Operation | Time | Modules parsed | Bodies rechecked |
+| --- | --- | ---: | ---: | ---: |
+| 2,253 modules | Warm no-op | 37.1 ms | 0 | 0 |
+| 2,253 modules | Body edit, mod500 (depth 500) | 132.2 ms | 1 | 1 |
+| 2,253 modules | Body edit, mod1000 (depth 1,000) | 231.9 ms | 1 | 1 |
+| 2,253 modules | Interface change | 3,368.4 ms | 1 | 2,254 |
+| 11,215 modules | Warm no-op | 97.7 ms | 0 | 0 |
+| 11,215 modules | Body edit, mod5000 (depth 5,000) | 398.0 ms | 1 | 1 |
+| 11,215 modules | Interface change | ~5.27 s | 1 | 11,216 |
+
+The interface-change numbers are dependency-correct, not accidental: every
+dependent of the changed module must be rechecked because its public interface
+hash changed. The body-edit numbers show the remaining bottleneck: the loader
+restores every transitive interface in the import chain even though only one
+body is checked. Cost tracks import depth: 500 interfaces take 132 ms, 1,000
+take 232 ms, and 5,000 take 398 ms. Semantic checking itself is 1-2 ms for the
+edited module.
+
+## Targets versus measured
+
+| Goal | Target | Measured | Status |
+| --- | --- | --- | --- |
+| Warm no-op, 3.6 M lines | < 200 ms | 37-98 ms | Met |
+| Stretch no-op | < 100 ms | 37 ms (2,253 modules); 98 ms (11,215 modules) | Met |
+| Local body edit, 3.6 M lines | < 200 ms | 132 ms at depth 500; 232 ms at depth 1,000; 398 ms at depth 5,000 | Met on shallow graphs; missed on deep chains |
+| Unrelated-file edit | Only affected deps | 1 body rechecked in tests | Met |
+| Native execution | Competitive with C | 0.84x-2.61x across workloads | Partial |
+| Correctness | No regressions | 6/6 CTest suites, ASan/UBSan clean | Met |
+
+These are targets, not claims of universal performance. The deep-chain local
+edit is an honest miss and is documented as a known limitation.
+
+## Comparison with Blood
+
+Blood reports an incremental-check result of approximately 0.2 seconds on a
+roughly 3.6-million-line codebase. That is a compiler-checking measurement, not
+a program-execution benchmark.
+
+Blood was **not installed** on this machine during the release, so no direct
+head-to-head run was possible. The Zag numbers above are therefore **not** a
+claim to have beaten Blood:
+
+- the hardware differs from Blood's reported machine;
+- the synthetic project shape differs from Blood's codebase;
+- the operations may not be equivalent (Blood may check a different amount of
+  work per edit);
+- no Blood binary or benchmark project was available to verify.
+
+What can be said is limited and verified: Zag's warm no-op checks on the
+generated 3.6 M-line projects measured 37-98 ms on this machine, and the
+manifest path performs no parsing or semantic analysis. A same-machine,
+same-project comparison remains future work.
+
+## Interpretation
+
+- **Compute parity.** Integer, floating-point, and array workloads match or
+  beat gcc at `-O2`. The integer result (0.84x) is faster than C on this
+  machine; the floating-point and array results are effectively equal.
+- **Recursion.** gcc's fib inlining still wins; Zag is 1.54x slower.
+- **Strings.** The quadratic behavior is gone. The remaining 2.6x gap is
+  runtime-call overhead and per-append bounds/length work, not asymptotic
+  growth.
+- **Allocation.** Zag is 1.17x slower than glibc malloc/free for 1 M small
+  allocations. The runtime allocator is a thin wrapper; the gap is call
+  overhead and bookkeeping.
+- **Compile time.** Cold checking is linear in source size. Warm checking is
+  dominated by hashing every source file for manifest validation, not by
+  parsing or type checking.
+
+## Raw data
+
+Runtime medians (ms), five runs each:
 
 ```
-cd tests/benchmarks
-./run.sh 2      # -O2 for both
-./run.sh 0      # -O0 for both
+int_arith   C 50.32  Zag 42.48
+float_arith C 36.31  Zag 36.34
+fib         C  3.93  Zag  6.04
+calls       C  0.64  Zag  0.74
+arrays      C 11.70  Zag 11.67
+strings     C  1.11  Zag  2.90
+alloc       C  8.29  Zag  9.72
 ```
 
-Each `.zag` file has a matching `.c` file implementing the identical
-algorithm and printing the identical output (verified before timing).
+Compile scaling (median unless noted):
+
+```
+1k       cold 17.1 ms / 50 MB    warm 15.5 ms / 49 MB
+10k      cold 26.7 ms / 51 MB    warm 15.7 ms / 49 MB
+100k     cold 122.5 ms / 89 MB   warm 19.0 ms / 49 MB
+1m       cold 1120.6 ms / 474 MB warm 39.3 ms / 50 MB
+3.6m/40  cold 4438.9 ms / 1779 MB warm 97.7 ms / 52 MB
+3.6m/200 warm 37.1 ms            body edit 132.2 ms (depth 500)
+```

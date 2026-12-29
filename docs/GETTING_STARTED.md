@@ -48,7 +48,7 @@ Check it:
 
 ```sh
 ./build/zag version
-# Zag v0.0.1 (LLVM 19.1.1)
+# Zag v0.0.2 (LLVM 19.1.1)
 ```
 
 ## 3. First program
@@ -109,7 +109,9 @@ fn main() -> i32 {
 Try the developer commands on it:
 
 ```sh
-./build/zag check first.zag      # type-check only
+./build/zag check first.zag      # incremental type-check
+./build/zag check --stats first.zag   # show cache statistics
+./build/zag check --clear-cache first.zag
 ./build/zag emit-ir first.zag    # see the LLVM IR
 ./build/zag emit-zir first.zag   # see Zag's own IR
 ./build/zag fmt first.zag         # canonical formatting
@@ -129,4 +131,6 @@ cd my_app
 - `docs/LANGUAGE_SPEC.md` — everything the language does, precisely
 - `examples/` — 8 programs covering every feature area
 - `docs/MEMORY_MODEL.md` — stack/heap/defer/unsafe rules
+- `docs/MEMORY_SAFETY.md` — v0.0.2 ownership and borrow diagnostics
+- `docs/INCREMENTAL.md` — how `zag check` reuses cached work
 - `docs/BENCHMARKS.md` — measured performance

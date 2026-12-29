@@ -15,15 +15,32 @@
 #include "../diagnostics/diag.h"
 #include "../ast/ast.h"
 
+typedef struct CacheDB CacheDB;
+
 typedef struct Module {
     const char *name;         /* e.g. "math" or "util" */
     bool done;                /* finished loading (sub-imports processed) */
     const char *path;         /* source path */
-    Program *prog;            /* parsed program */
+    Program *prog;            /* parsed program (NULL when restored from cache) */
     FnDecl **fns;             /* all function declarations */
     size_t nfns;
+    size_t fns_cap;
     StructDecl **structs;
     size_t nstructs;
+    size_t structs_cap;
+
+    /* incremental-compilation state */
+    bool is_root;             /* the file named on the command line */
+    bool from_cache;          /* interface materialized from the cache */
+    bool body_checked;        /* body checked during this run */
+    bool body_cached;         /* cached body result is valid */
+    uint64_t content_hash;
+    uint64_t iface_hash;
+    char **imports;           /* import names in declaration order */
+    size_t nimports;
+    uint64_t *import_hashes;  /* interface hashes of imports (cache check) */
+    DiagEntry *cached_diags;  /* diagnostics recorded by a cached body check */
+    size_t ncached_diags;
 } Module;
 
 typedef struct ModuleLoader {
@@ -33,8 +50,15 @@ typedef struct ModuleLoader {
     char *std_dir;               /* discovered std directory (may be NULL) */
     Module **loaded;
     size_t nloaded;
+    size_t loaded_cap;
     const char **loading;        /* import stack for cycle detection */
     size_t nloading;
+    size_t loading_cap;
+    StrMap loaded_map;           /* module name -> Module* */
+    StrMap loading_map;          /* module name -> Module* (in progress) */
+    CacheDB *cache;              /* NULL disables the persistent cache */
+    bool use_cache;
+    bool cache_failed;           /* set when a cache problem forces a fallback */
 } ModuleLoader;
 
 ModuleLoader *mod_loader_create(Arena *arena, Diag *diag, const char *main_file);

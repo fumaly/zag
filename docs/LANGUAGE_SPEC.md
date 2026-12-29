@@ -1,7 +1,7 @@
-# Zag Language Specification — v0.0.1
+# Zag Language Specification — v0.0.2
 
 This document specifies **exactly what the reference compiler implements**.
-Anything not listed here is not implemented in v0.0.1.
+Anything not listed here is not implemented in v0.0.2.
 
 ## 1. Source files and lexical structure
 
@@ -15,7 +15,7 @@ Anything not listed here is not implemented in v0.0.1.
 - Float literals: `3.14`, `1e5`, `2.5e-3` (decimal digits required around
   the dot; no leading-dot literals).
 - String literals: `"..."` with escapes `\n \t \r \0 \\ \" \' \xHH`.
-  No multi-line strings in v0.0.1. `str` is UTF-8; the byte length is
+  No multi-line strings in v0.0.2. `str` is UTF-8; the byte length is
   available via `len(s)`.
 - Keywords: `fn let mut struct return if else while for in break continue
   defer unsafe import as extern true false`.
@@ -75,7 +75,7 @@ counter = counter + 1;
 counter += 1;             // += -= *= /= %=
 ```
 
-- Declarations **must** initialize (v0.0.1 has no deferred initialization).
+- Declarations **must** initialize (v0.0.2 has no deferred initialization).
 - Shadowing in an inner scope is allowed; redeclaration in the same scope is
   an error.
 - Assignment requires a mutable lvalue and matching types.
@@ -178,9 +178,10 @@ print(part == "héllo");         // byte comparison
 - Slices `s[a..b]` require `a <= b <= len`, with `a` also checked when
   signed; violations trap with a clear message and exit code 1.
 - Slices **borrow** from the original (no copy): they must not outlive it
-  (not enforced at compile time in v0.0.1).
-- Concatenation allocates a fresh buffer; freeing it is the caller's job
-  (`free(s)`).
+  (not enforced at compile time in v0.0.2).
+- Concatenation normally allocates a fresh buffer; freeing it is the caller's
+  job (`free(s)`). The self-append form `s = s + x` is recognized as an owned
+  append and grows `s` in place when possible.
 
 ## 11. Pointers and unsafe
 
@@ -199,8 +200,11 @@ unsafe {
 - **Any dereference (`*p` for read or write) and pointer indexing requires an
   `unsafe` block.** Taking an address does not.
 - `unsafe` blocks nest and may contain any statements.
-- There is **no** borrow checking or ownership analysis in v0.0.1; the rules
-  above are what the compiler enforces. See `docs/MEMORY_MODEL.md`.
+- v0.0.2 adds an intraprocedural ownership and borrow analysis: use after
+  free, double free, use after move, returned references to locals, and
+  conflicting `&mut` borrows are diagnosed. `unsafe` suppresses these checks.
+  The analysis does not cover lifetimes of slices, struct fields, parameters,
+  or globals. See `docs/MEMORY_SAFETY.md`.
 
 ## 12. defer
 
@@ -233,7 +237,7 @@ let g: i32  = 97.5 as i32;  // truncates toward zero (LLVM fptosi)
 ```
 
 Numeric and bool casts only. `str`, structs, arrays, pointers, `void` cannot
-be cast in v0.0.1.
+be cast in v0.0.2.
 
 ## 14. Modules
 
@@ -252,7 +256,7 @@ fn main() -> i32 { return math.sqrt(2.0) as i32; }
   before any body is analyzed; use it for mutual recursion.
 - Builtins that need no import: `print`, `len`, `alloc`, `free`.
 
-## 15. Standard library surface (v0.0.1)
+## 15. Standard library surface (v0.0.2)
 
 ```
 core:     panic(msg)

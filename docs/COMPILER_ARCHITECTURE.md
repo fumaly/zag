@@ -1,4 +1,4 @@
-# Zag Compiler Architecture — v0.0.1
+# Zag Compiler Architecture — v0.0.2
 
 ## Pipeline
 
@@ -32,6 +32,26 @@ Zag source
 is a three-line entry point. All compiler memory comes from an arena that is
 destroyed at the end of each compilation, so the compiler cannot leak by
 construction.
+
+## Incremental path (`zag check`)
+
+`compiler/incremental/incremental.c` implements a separate driver that stops
+after semantic analysis:
+
+```
+manifest hash check  ->  module graph load  ->  body checking  ->  cache write
+   (no AST, no LLVM)      (cache or parse)      (misses only)      (atomic)
+```
+
+`compiler/cache/cache.c` owns the persistent store: per-module interface/body
+entries and a whole-program manifest. Interfaces are encoded as deterministic
+bytes and keyed by content hash; body results carry a fingerprint over the
+source, interface, cache tag, and loaded-interface context. Any validation
+failure is a miss, never a stale hit. See [Incremental compilation](INCREMENTAL.md)
+and [Cache architecture](CACHE.md).
+
+`zag build` and `zag run` continue to use the full pipeline; the cache is not
+consulted for native code generation in v0.0.2.
 
 ## Stage details
 
@@ -71,8 +91,10 @@ Two and a half phases:
    checking, expression typing with **literal adaptation** (literals adopt an
    annotated type; everything else must match exactly), lvalue/mutability
    analysis, `unsafe` tracking for pointer operations, loop context for
-   `break`/`continue`, and return-path completeness (a non-void function must
-   return on all paths).
+   `break`/`continue`, return-path completeness (a non-void function must
+   return on all paths), and intraprocedural ownership/borrow checks
+   (use-after-free, double free, moves, returned local references, conflicting
+   mutable borrows, leaks).
 
 Everything the later stages need is stored on the AST itself (`e->type`,
 `e->sym`, `e->fn`, `e->builtin`, resolved fields, etc.).
@@ -152,11 +174,13 @@ compiler executable) and `-lm`. Cross links require a target-capable driver
 
 ```
 compiler/   cli, common, diagnostics, lexer, ast, parser, types,
-            semantic, modules, zir, llvm (backend), optimizer, linker
+            semantic, modules, zir, llvm (backend), optimizer, linker,
+            incremental, cache
 runtime/    C runtime: core, memory, strings, io, math, platform
 std/        standard library modules (Zag source with extern fns)
 examples/   8 sample programs
-tests/      unit, integration, benchmarks
-docs/       spec, architecture, memory model, backend, cross, benchmarks
+tests/      unit, integration, incremental, benchmarks
+docs/       spec, architecture, memory model, memory safety, incremental,
+            cache, backend, cross, benchmarks
 third_party/ vendored LLVM C API headers (19.1) + attribution
 ```

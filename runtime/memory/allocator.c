@@ -1,7 +1,7 @@
 /* runtime/memory/allocator.c - default system allocator.
  *
  * zag_alloc returns NULL only after printing a diagnostic and exiting with
- * code 70 (allocation failure is fail-fast by design in v0.0.1; see
+ * code 70 (allocation failure is fail-fast by design in v0.0.2; see
  * docs/MEMORY_MODEL.md).
  */
 #include "../runtime.h"

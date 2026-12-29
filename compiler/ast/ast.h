@@ -40,6 +40,8 @@ struct Expr {
     Type *type;              /* filled by semantic analysis */
     bool is_lvalue;           /* expression can be assigned to / addressed */
     bool is_mut_lvalue;       /* lvalue refers to a mutable location */
+    bool owns_value;          /* semantic: expression yields an owned value */
+    bool append_owned;        /* `s = s + t`: reuse the left buffer */
     /* filled by semantic analysis */
     struct FnDecl *fn;        /* EX_CALL: resolved user/extern function */
     struct StructDecl *sdecl; /* EX_STRUCT_LIT: resolved struct */
@@ -89,7 +91,7 @@ struct Stmt {
         struct { bool is_mut; const char *name; Type *ty; Expr *init; struct VarSym *sym; } var;
         Expr *expr;
         struct { Expr *target; Expr *value; } assign;
-        struct { BinOp op; Expr *target; Expr *value; } compound;   /* target op= value */
+        struct { BinOp op; Expr *target; Expr *value; bool append_owned; } compound;   /* target op= value */
         struct { Expr *cond; Stmt *thenb; Stmt *elseb; } ifs;
         struct { Expr *cond; Stmt *body; } whiles;
         struct { const char *varname; Loc var_loc; Expr *lo, *hi; Stmt *body; struct VarSym *sym; } fors;
@@ -170,6 +172,7 @@ typedef struct Program {
     const char *module_name;   /* module name for this file; NULL/"main" for root */
     Decl **decls;
     size_t ndecls;
+    size_t decls_cap;
     Arena *arena;
 } Program;
 
@@ -193,6 +196,13 @@ typedef struct VarSym {
     Loc loc;
     struct VarSym *shadowed;   /* previous symbol with the same name */
     struct ZLocal *zlocal;     /* bound during ZIR generation */
+    /* ownership / borrow state (semantic analysis only) */
+    bool owns;                 /* holds an owned heap allocation */
+    bool freed;                /* explicitly freed */
+    bool moved;                /* ownership transferred */
+    bool deferred_free;        /* `defer free(x)` scheduled */
+    bool mut_borrowed;         /* `&mut x` seen in the current statement */
+    bool imm_borrowed;         /* `&x` seen in the current statement */
 } VarSym;
 
 #endif /* ZAG_AST_H */

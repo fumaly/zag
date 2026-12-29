@@ -53,7 +53,7 @@ ctest --test-dir build --output-on-failure     # unit + integration tests
 - New language features change `docs/LANGUAGE_SPEC.md` in the same commit;
   docs must match implementation exactly.
 - Diagnostics format: `file:line:col: error: message` plus an optional
-  `  hint:` line. Deterministic order, no colors in v0.0.1.
+  `  hint:` line. Deterministic order, no colors in v0.0.2.
 
 ## Testing expectations
 

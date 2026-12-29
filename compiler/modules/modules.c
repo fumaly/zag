@@ -67,6 +67,8 @@ ModuleLoader *mod_loader_create(Arena *arena, Diag *diag, const char *main_file)
     ModuleLoader *ml = (ModuleLoader *)arena_calloc(arena, sizeof(ModuleLoader));
     ml->arena = arena;
     ml->diag = diag;
+    strmap_init(&ml->loaded_map, arena);
+    strmap_init(&ml->loading_map, arena);
     ml->std_dir = (char *)mod_find_std_dir(arena);
     if (main_file) {
         ml->main_dir = path_dirname(arena, main_file);
@@ -75,9 +77,7 @@ ModuleLoader *mod_loader_create(Arena *arena, Diag *diag, const char *main_file)
 }
 
 static Module *find_loaded(ModuleLoader *ml, const char *name) {
-    for (size_t i = 0; i < ml->nloaded; i++)
-        if (!strcmp(ml->loaded[i]->name, name)) return ml->loaded[i];
-    return NULL;
+    return (Module *)strmap_get_cstr(&ml->loaded_map, name);
 }
 
 static bool is_loading(ModuleLoader *ml, const char *name) {
@@ -96,21 +96,36 @@ static Module *module_register(ModuleLoader *ml, const char *name, const char *p
         if (d->kind == DECL_FN) {
             FnDecl *fd = d->u.fn;
             fd->qualname = arena_sprintf(ml->arena, "%s.%s", name, fd->name);
-            m->fns = (FnDecl **)arena_resize(ml->arena, m->fns,
-                                             m->nfns * sizeof(FnDecl *), (m->nfns + 1) * sizeof(FnDecl *));
+            if (m->nfns == m->fns_cap) {
+                size_t ncap = m->fns_cap ? m->fns_cap * 2 : 16;
+                FnDecl **nf = (FnDecl **)arena_alloc(ml->arena, ncap * sizeof(FnDecl *));
+                if (m->nfns) memcpy(nf, m->fns, m->nfns * sizeof(FnDecl *));
+                m->fns = nf;
+                m->fns_cap = ncap;
+            }
             m->fns[m->nfns++] = fd;
         } else if (d->kind == DECL_STRUCT) {
             StructDecl *sd = d->u.st;
             sd->qualname = arena_sprintf(ml->arena, "%s.%s", name, sd->name);
-            m->structs = (StructDecl **)arena_resize(ml->arena, m->structs,
-                                                      m->nstructs * sizeof(StructDecl *),
-                                                      (m->nstructs + 1) * sizeof(StructDecl *));
+            if (m->nstructs == m->structs_cap) {
+                size_t ncap = m->structs_cap ? m->structs_cap * 2 : 16;
+                StructDecl **ns = (StructDecl **)arena_alloc(ml->arena, ncap * sizeof(StructDecl *));
+                if (m->nstructs) memcpy(ns, m->structs, m->nstructs * sizeof(StructDecl *));
+                m->structs = ns;
+                m->structs_cap = ncap;
+            }
             m->structs[m->nstructs++] = sd;
         }
     }
-    ml->loaded = (Module **)arena_resize(ml->arena, ml->loaded,
-                                         ml->nloaded * sizeof(Module *), (ml->nloaded + 1) * sizeof(Module *));
+    if (ml->nloaded == ml->loaded_cap) {
+        size_t ncap = ml->loaded_cap ? ml->loaded_cap * 2 : 16;
+        Module **nl = (Module **)arena_alloc(ml->arena, ncap * sizeof(Module *));
+        if (ml->nloaded) memcpy(nl, ml->loaded, ml->nloaded * sizeof(Module *));
+        ml->loaded = nl;
+        ml->loaded_cap = ncap;
+    }
     ml->loaded[ml->nloaded++] = m;
+    strmap_put(&ml->loaded_map, m->name, strlen(m->name), m);
     return m;
 }
 
@@ -169,9 +184,13 @@ Module *mod_import(ModuleLoader *ml, const char *name, Loc loc) {
     }
 
     /* push on import stack */
-    ml->loading = (const char **)arena_resize(ml->arena, (void **)ml->loading,
-                                              ml->nloading * sizeof(const char *),
-                                              (ml->nloading + 1) * sizeof(const char *));
+    if (ml->nloading == ml->loading_cap) {
+        size_t ncap = ml->loading_cap ? ml->loading_cap * 2 : 16;
+        const char **nl = (const char **)arena_alloc(ml->arena, ncap * sizeof(const char *));
+        if (ml->nloading) memcpy(nl, ml->loading, ml->nloading * sizeof(const char *));
+        ml->loading = nl;
+        ml->loading_cap = ncap;
+    }
     ml->loading[ml->nloading++] = name;
 
     /* parse the module file */
