@@ -1,6 +1,6 @@
 /* ast_print.c - canonical Zag source formatting from the AST.
  *
- * Formatting rules (v0.0.2):
+ * Formatting rules (v0.0.1):
  *  - 4-space indentation, K&R braces;
  *  - one statement per line, single blank line between declarations;
  *  - operators are always space-separated;
@@ -15,6 +15,9 @@ typedef struct {
 } PP;
 
 static void pp_stmt(PP *p, Stmt *st);
+
+/* render an expression to a fresh string */
+static char *render_expr(Arena *a, Expr *e);
 
 static void pp_indent(PP *p) {
     for (int i = 0; i < p->indent; i++) sb_puts(&p->sb, "    ");

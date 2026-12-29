@@ -22,32 +22,6 @@ unsigned char *zag_str_concat(const char *a, long long alen,
     return p;
 }
 
-/* Append that may take ownership of `a`.  When a_owned is true the old
- * buffer is reallocated in place, which turns repeated `s = s + t` loops
- * into amortized O(n) instead of leaking every intermediate string. */
-unsigned char *zag_str_concat_owned(const char *a, long long alen,
-                                    const char *b, long long blen,
-                                    long long *outlen, unsigned char a_owned) {
-    if (!a_owned || !a)
-        return zag_str_concat(a, alen, b, blen, outlen);
-    if (alen < 0) alen = 0;
-    if (blen < 0) blen = 0;
-    size_t n = (size_t)(alen + blen);
-    unsigned char *p = (unsigned char *)realloc((void *)a, n ? n : 1);
-    if (!p) {
-        p = (unsigned char *)malloc(n ? n : 1);
-        if (!p) {
-            fprintf(stderr, "zag: out of memory in string concatenation (%zu bytes)\n", n);
-            exit(70);
-        }
-        if (alen) memcpy(p, a, (size_t)alen);
-        free((void *)a);
-    }
-    if (blen) memcpy(p + alen, b, (size_t)blen);
-    *outlen = (long long)n;
-    return p;
-}
-
 unsigned char zag_str_eq(const char *a, long long alen,
                          const char *b, long long blen) {
     if (alen != blen) return 0;

@@ -1,4 +1,4 @@
-# The LLVM Backend — v0.0.2
+# The LLVM Backend — v0.0.1
 
 ## Scope
 
@@ -45,11 +45,6 @@ Two API facts that matter with LLVM 19 opaque pointers:
   followed by `unreachable`.
 - String slicing lowers to extract-GEP-extract plus equivalent checks calling
   `zag_slice_fail`.
-- String concatenation calls `zag_str_concat`. When ZIR marks a local as the
-  owner of the left operand (`ownset @s = 1`, emitted for `s = s + x`), the
-  backend calls `zag_str_concat_owned` instead, which reuses and grows the
-  existing buffer with `realloc`. The old storage is not freed twice; the
-  result replaces the local and ownership stays with it.
 - Two-phase functions: every function is declared before any body is lowered,
   so forward and mutually recursive calls resolve to real values.
 - `alloc(T, n)` computes `n × ABISize(T)` with `ABIAlign(T)` at runtime from

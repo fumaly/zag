@@ -35,9 +35,7 @@ struct ZLocal {
     Type *ty;
     int id;
     bool is_param;
-    bool track_owned;       /* str local with a dynamic ownership bit */
     void *lowered;          /* backend: alloca slot cache */
-    void *lowered_owned;    /* backend: i1 ownership-bit alloca */
 };
 
 typedef enum {
@@ -57,7 +55,6 @@ typedef enum {
     ZI_INDEXADDR,  /* array addr, index val (bounds-checked)    */
     ZI_SLICE,      /* str val, lo, hi (bounds-checked) -> str   */
     ZI_STRLEN,     /* str val -> usize                          */
-    ZI_OWN_SET,    /* set a str local's dynamic ownership bit    */
     ZI_MAKEAGG,    /* values -> struct/array value              */
     ZI_BR,         /* cond, then block, else block              */
     ZI_JMP,        /* block                                     */
@@ -99,9 +96,6 @@ struct ZInstr {
     uint64_t arr_len;   /* INDEXADDR: static length */
     const char *file; int line;
     Type *from;         /* CAST source type */
-    bool append_owned;  /* BINOP str: reuse/free the left buffer */
-    ZLocal *owned_local;/* BINOP str: local whose ownership bit is used */
-    bool own_value;     /* OWN_SET value */
 };
 
 struct ZBlock {

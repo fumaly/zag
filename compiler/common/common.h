@@ -40,12 +40,10 @@ typedef struct ArenaChunk ArenaChunk;
 typedef struct Arena {
     ArenaChunk *chunks;   /* linked list of chunks; the head is the active one */
     size_t total;         /* total bytes allocated from the arena */
-    void *intern;         /* lazily created string-interning table */
 } Arena;
 
 Arena *arena_create(void);
 void arena_destroy(Arena *a);
-void arena_reset(Arena *a);   /* frees all but one small chunk for reuse */
 void *arena_alloc(Arena *a, size_t n);                 /* 16-byte aligned */
 void *arena_calloc(Arena *a, size_t n);                /* zeroed memory   */
 void *arena_resize(Arena *a, void *old, size_t oldn, size_t newn);
@@ -53,57 +51,6 @@ char *arena_memdup(Arena *a, const void *p, size_t n);
 char *arena_strdup(Arena *a, const char *s);
 char *arena_strndup(Arena *a, const char *s, size_t n);
 char *arena_sprintf(Arena *a, const char *fmt, ...);
-
-/* Interns a string for the lifetime of the arena. Repeated identifiers
- * return the same pointer, which cuts AST memory for large projects. */
-char *arena_intern(Arena *a, const char *s, size_t n);
-
-/* ------------------------------------------------------------------ */
-/* Hashing                                                              */
-/* ------------------------------------------------------------------ */
-
-/* Fast, deterministic 64-bit hash (xxhash-style; not cryptographic). */
-uint64_t zag_hash64(const void *data, size_t len);
-uint64_t zag_hash_mix(uint64_t h, uint64_t v);
-
-/* ------------------------------------------------------------------ */
-/* String-keyed hash map (open addressing, arena-backed, no deletion)   */
-/* ------------------------------------------------------------------ */
-
-typedef struct StrMapSlot {
-    const char *key;
-    size_t klen;
-    uint64_t hash;
-    void *val;
-} StrMapSlot;
-
-typedef struct StrMap {
-    StrMapSlot *slots;
-    size_t cap;      /* power of two */
-    size_t count;
-    Arena *arena;
-} StrMap;
-
-void strmap_init(StrMap *m, Arena *arena);
-void *strmap_get(StrMap *m, const char *key, size_t klen);
-void *strmap_get_cstr(StrMap *m, const char *key);
-/* Returns false when the key already exists (the old value is kept). */
-bool strmap_put(StrMap *m, const char *key, size_t klen, void *val);
-
-/* Growable typed array with an explicit capacity. `items` is arena-backed;
- * growth is amortized doubling, so n pushes allocate O(n) memory, not O(n^2).
- * Usage: Vec v; vec_init(&v, arena); T *p = vec_push(&v, sizeof(T)); */
-typedef struct Vec {
-    void *items;
-    size_t count;
-    size_t cap;
-    size_t item_size;
-    Arena *arena;
-} Vec;
-
-void vec_init(Vec *v, Arena *arena, size_t item_size);
-void *vec_push(Vec *v);
-void vec_reserve(Vec *v, size_t want);
 
 /* ------------------------------------------------------------------ */
 /* Source locations                                                     */
@@ -169,8 +116,6 @@ void *ptrlist_pop(PtrList *l);
 /* Reads an entire file. Returns 0 on success. The buffer is allocated from
  * `arena` and always NUL-terminated (the NUL is not part of `len`). */
 int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *out_len);
-/* Reads and hashes a file without retaining its contents (thread-safe). */
-int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size);
 int write_entire_file(const char *path, const char *data, size_t len);
 int file_exists(const char *path);
 int dir_exists(const char *path);

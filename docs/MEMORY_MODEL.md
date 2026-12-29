@@ -1,4 +1,4 @@
-# Zag Memory Model — v0.0.2
+# Zag Memory Model — v0.0.1
 
 Zag's memory management is **hybrid and explicit**: stack by default, heap
 by request, cleanup by `defer`. There is **no garbage collector** and no
@@ -34,7 +34,7 @@ free(buffer);                   // explicit release
   `zag: out of memory: allocation of N bytes failed` to stderr and exits with
   code 70. It does not return NULL to the program.
 
-### Ownership rules (partially enforced in v0.0.2)
+### Ownership rules (documented, not enforced)
 
 - The caller of `alloc` owns the allocation and is responsible for `free`.
 - `defer free(x)` at the point of allocation is the recommended pattern and
@@ -51,12 +51,8 @@ free(buffer);                   // explicit release
 - `str` slices (`s[a..b]`) borrow the parent buffer; they must not be used
   after the parent is freed, and must not be freed themselves.
 - A pointer to a local (`&x`) must not escape the local's scope.
-- v0.0.2 enforces a subset at compile time: use after free, double free, use
-  after move, returned references to locals, and conflicting `&mut` borrows.
-  Slice lifetimes, struct-field ownership, parameter ownership, and global
-  state are still documented rules, not checked. `unsafe` is the explicit
-  escape hatch. Zag does not claim Rust-equivalent memory safety.
-  See [Memory safety checking](MEMORY_SAFETY.md).
+- **These rules are documentation in v0.0.1, not compiler-enforced checks.**
+  Zag does not claim Rust-equivalent memory safety.
 
 ## defer
 
@@ -127,6 +123,6 @@ zag_realloc(p, size)        -> *mut u8     system realloc
 zag_free(p)                                system free
 ```
 
-v0.0.2 ships one implementation (the system allocator). The interface is
+v0.0.1 ships one implementation (the system allocator). The interface is
 deliberately small so a future release can add arena/pool allocators without
 changing language semantics.

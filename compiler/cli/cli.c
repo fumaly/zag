@@ -25,8 +25,6 @@
 #include "lexer/lexer.h"
 #include "parser/parser.h"
 #include "semantic/semantic.h"
-#include "incremental/incremental.h"
-#include "cache/cache.h"
 #include "zir/zir.h"
 #include "llvm/backend.h"
 #include "optimizer/optimizer.h"
@@ -50,7 +48,7 @@
 #endif
 
 #ifndef ZAG_VERSION_STRING
-#define ZAG_VERSION_STRING "0.0.2"
+#define ZAG_VERSION_STRING "0.0.1"
 #endif
 
 #define EXIT_OK     0
@@ -72,7 +70,7 @@ static void print_help(FILE *out) {
     "  version                     print the compiler version and LLVM info\n"
     "  help                        print this message\n"
     "  init <name>                 create a new project directory\n"
-    "  check <file.zag>            incremental type-check without code generation\n"
+    "  check <file.zag>            parse and type-check without code generation\n"
     "  build [flags] <file.zag>     compile to a native executable\n"
     "  run <file.zag>               compile and execute\n"
     "  emit-ir <file.zag>           print the generated LLVM IR to stdout\n"
@@ -90,16 +88,6 @@ static void print_help(FILE *out) {
     "  --out-dir <dir>              output directory (default: temp dir)\n"
     "  --emit-llvm                  also write the .ll file\n"
     "  --emit-obj                   keep the object file\n"
-    "\n"
-    "CHECK FLAGS:\n"
-    "  --no-cache                   disable incremental cache reads and writes\n"
-    "  --clear-cache                empty the cache before checking\n"
-    "  --stats                      print cache and module statistics\n"
-    "  --timings                    print phase timings\n"
-    "  --why                        explain each module's cache decision\n"
-    "  --jobs N                     hashing worker count (0 = automatic)\n"
-    "  --cache-dir <dir>            override the cache directory\n"
-    "  --no-ownership               disable ownership/borrow checking\n"
     "\n"
     "ENVIRONMENT:\n"
     "  ZAG_CC             C compiler driver used for linking (default: cc)\n"
@@ -402,74 +390,30 @@ static int cmd_init(const char *name) {
     return EXIT_OK;
 }
 
-static void print_check_report(const CheckOutcome *out) {
-    const CacheStats *st = &out->stats;
-    printf("cache directory: %s\n", out->cache_dir ? out->cache_dir : "(disabled)");
-    printf("cache: %llu lookups, %llu hits, %llu misses, %llu corrupt, %llu writes (%llu write errors)\n",
-           (unsigned long long)st->lookups, (unsigned long long)st->hits,
-           (unsigned long long)st->misses, (unsigned long long)st->corrupt,
-           (unsigned long long)st->writes, (unsigned long long)st->write_errors);
-    printf("modules: %llu loaded, %llu parsed, %llu interface hits, %llu body hits, %llu body misses\n",
-           (unsigned long long)st->modules, (unsigned long long)st->parsed,
-           (unsigned long long)st->interface_hits, (unsigned long long)st->body_hits,
-           (unsigned long long)st->body_misses);
-    printf("manifest no-op hits: %llu\n", (unsigned long long)st->manifest_hits);
-    printf("source bytes hashed: %llu\n", (unsigned long long)st->bytes_hashed);
-    printf("incremental: %s%s\n", out->used_incremental ? "yes" : "no",
-           out->fallback ? " (safe full fallback)" : "");
-    printf("timings: total %.2f ms (hash %.2f, load %.2f, body %.2f, write %.2f, fallback %.2f)\n",
-           out->total_ms, out->hash_ms, out->load_ms, out->body_ms, out->write_ms,
-           out->fallback_ms);
-}
-
-static int cmd_check(int argc, char **argv) {
-    CheckOptions opts;
-    memset(&opts, 0, sizeof opts);
-    opts.use_cache = true;
-    opts.ownership = true;
-    const char *file = NULL;
-
-    for (int i = 0; i < argc; i++) {
-        const char *a = argv[i];
-        if (!strcmp(a, "--no-cache")) opts.use_cache = false;
-        else if (!strcmp(a, "--clear-cache")) opts.clear_cache = true;
-        else if (!strcmp(a, "--stats")) opts.stats = true;
-        else if (!strcmp(a, "--why")) opts.why = true;
-        else if (!strcmp(a, "--timings")) opts.timings = true;
-        else if (!strcmp(a, "--no-ownership")) opts.ownership = false;
-        else if (!strcmp(a, "--cache-dir")) {
-            if (++i >= argc) { fprintf(stderr, "zag: --cache-dir requires a directory\n"); return EXIT_USAGE; }
-            opts.cache_dir = argv[i];
-        } else if (!strcmp(a, "--jobs") || !strcmp(a, "-j")) {
-            if (++i >= argc) { fprintf(stderr, "zag: --jobs requires a number\n"); return EXIT_USAGE; }
-            opts.jobs = atoi(argv[i]);
-            if (opts.jobs < 0) opts.jobs = 1;
-        } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
-            print_help(stdout);
-            return EXIT_OK;
-        } else if (a[0] == '-') {
-            fprintf(stderr, "zag: unknown check option '%s'\n", a);
-            return EXIT_USAGE;
-        } else {
-            if (file) { fprintf(stderr, "zag: check takes a single source file\n"); return EXIT_USAGE; }
-            file = a;
-        }
-    }
-    if (!file) {
-        fprintf(stderr, "zag: check requires one file\n");
-        return EXIT_USAGE;
-    }
+static int cmd_check(const char *file) {
     if (!is_zag_file(file)) return EXIT_USAGE;
-
     Arena *a = arena_create();
     Diag *diag = diag_create(a);
-    CheckOutcome out;
-    int rc = incremental_check(a, diag, file, &opts, &out);
-    if (diag->count > 0) diag_emit(diag, stderr);
-    if (rc == EXIT_OK) printf("%s: ok\n", file);
-    if (opts.stats || opts.timings) print_check_report(&out);
+    char *src = NULL; size_t n = 0;
+    if (read_entire_file(a, file, &src, &n) != 0) {
+        fprintf(stderr, "zag: cannot read '%s'\n", file);
+        arena_destroy(a);
+        return EXIT_FAIL;
+    }
+    TokList *toks = lex_source(a, file, src, n, diag);
+    Program *prog = parse_tokens(a, toks, file, NULL, diag);
+    ModuleLoader *mods = mod_loader_create(a, diag, file);
+    sem_analyze(a, prog, mods, diag);
+    if (diag_has_errors(diag)) {
+        diag_emit(diag, stderr);
+        arena_destroy(a);
+        return EXIT_FAIL;
+    }
+    if (diag->count > 0)
+        diag_emit(diag, stderr);   /* warnings */
+    printf("%s: ok\n", file);
     arena_destroy(a);
-    return rc;
+    return EXIT_OK;
 }
 
 static int cmd_emit_ir(const char *file, int opt_level) {
@@ -814,7 +758,10 @@ int cli_main(int argc, char **argv) {
         return EXIT_OK;
     }
     if (!strcmp(cmd, "init")) return cmd_init(restc ? restv[0] : NULL);
-    if (!strcmp(cmd, "check")) return cmd_check(restc, restv);
+    if (!strcmp(cmd, "check")) {
+        if (restc != 1) { fprintf(stderr, "zag: check requires one file\n"); return EXIT_USAGE; }
+        return cmd_check(restv[0]);
+    }
     if (!strcmp(cmd, "build")) return cmd_build_run(restc, restv, false);
     if (!strcmp(cmd, "run")) return cmd_build_run(restc, restv, true);
     if (!strcmp(cmd, "emit-ir")) return cmd_emit_ir(restc ? restv[0] : NULL, 0);

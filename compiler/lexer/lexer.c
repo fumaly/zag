@@ -40,16 +40,12 @@ static Loc prev_loc(Lexer *lx) {
     return loc_make(lx->file, lx->line, col);
 }
 
-/* token list growth is arena-based, amortized doubling */
+/* token list growth is arena-based */
 static void toklist_push(TokList *out, Arena *arena, Token t) {
-    if (out->count == out->cap) {
-        size_t ncap = out->cap ? out->cap * 2 : 128;
-        Token *nt = (Token *)arena_alloc(arena, ncap * sizeof(Token));
-        if (out->count) memcpy(nt, out->toks, out->count * sizeof(Token));
-        out->toks = nt;
-        out->cap = ncap;
-    }
-    out->toks[out->count++] = t;
+    size_t n = out->count;
+    out->toks = (Token *)arena_resize(arena, out->toks, n * sizeof(Token), (n + 1) * sizeof(Token));
+    out->toks[n] = t;
+    out->count = n + 1;
 }
 
 /* keywords table */

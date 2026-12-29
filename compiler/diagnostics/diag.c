@@ -29,13 +29,9 @@ static void diag_append(Diag *d, DiagKind kind, Loc loc, const char *fmt, va_lis
     e.kind = kind;
     e.loc = loc;
     e.msg = arena_strndup(d->arena, msg, (size_t)n);
-    if (d->count == d->cap) {
-        size_t ncap = d->cap ? d->cap * 2 : 16;
-        DiagEntry *ni = (DiagEntry *)arena_alloc(d->arena, ncap * sizeof(DiagEntry));
-        if (d->count) memcpy(ni, d->items, d->count * sizeof(DiagEntry));
-        d->items = ni;
-        d->cap = ncap;
-    }
+    d->items = (DiagEntry *)arena_resize(d->arena, d->items,
+                                         d->count * sizeof(DiagEntry),
+                                         (d->count + 1) * sizeof(DiagEntry));
     d->items[d->count++] = e;
     if (kind == DIAG_ERROR) d->errors++;
     if (kind == DIAG_WARNING) d->warnings++;
@@ -65,38 +61,6 @@ void diag_note(Diag *d, Loc loc, const char *fmt, ...) {
     va_end(ap);
 }
 
-void diag_record(Diag *d, DiagKind kind, Loc loc, const char *msg, const char *hint) {
-    if (kind == DIAG_ERROR && d->errors >= ZAG_MAX_ERRORS) {
-        d->errors_capped = 1;
-        return;
-    }
-    if (d->count == d->cap) {
-        size_t ncap = d->cap ? d->cap * 2 : 16;
-        DiagEntry *ni = (DiagEntry *)arena_alloc(d->arena, ncap * sizeof(DiagEntry));
-        if (d->count) memcpy(ni, d->items, d->count * sizeof(DiagEntry));
-        d->items = ni;
-        d->cap = ncap;
-    }
-    DiagEntry e;
-    memset(&e, 0, sizeof e);
-    e.kind = kind;
-    e.loc = loc;
-    e.msg = arena_strdup(d->arena, msg ? msg : "");
-    e.hint = hint ? arena_strdup(d->arena, hint) : NULL;
-    d->items[d->count++] = e;
-    if (kind == DIAG_ERROR) d->errors++;
-    if (kind == DIAG_WARNING) d->warnings++;
-}
-
-DiagEntry *diag_snapshot_since(Diag *d, size_t start, size_t *out_count) {
-    size_t n = d->count > start ? d->count - start : 0;
-    *out_count = n;
-    if (!n) return NULL;
-    DiagEntry *out = (DiagEntry *)arena_alloc(d->arena, n * sizeof(DiagEntry));
-    memcpy(out, d->items + start, n * sizeof(DiagEntry));
-    return out;
-}
-
 void diag_hint(Diag *d, const char *fmt, ...) {
     if (d->count == 0) return;
     char msg[1024];
@@ -105,13 +69,6 @@ void diag_hint(Diag *d, const char *fmt, ...) {
     va_end(ap);
     if (n < 0) return;
     d->items[d->count - 1].hint = arena_strndup(d->arena, msg, (size_t)n);
-}
-
-void diag_reset(Diag *d) {
-    d->count = 0;
-    d->errors = 0;
-    d->warnings = 0;
-    d->errors_capped = 0;
 }
 
 bool diag_has_errors(const Diag *d) { return d->errors > 0; }

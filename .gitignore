@@ -31,10 +31,5 @@ Thumbs.db
 
 # Test artifacts
 tests/**/actual_output*
-tests/**/.zag-cache/
-.zag-cache/
 *.zag.out.tmp
-*.cbin
-*.zbin
-*.ll
 .clang-format.tmp

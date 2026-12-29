@@ -1,12 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(zag LANGUAGES C)
-set(THREADS_PREFER_PTHREAD_FLAG ON)
-find_package(Threads REQUIRED)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-set(ZAG_VERSION "0.0.2")
+set(ZAG_VERSION "0.0.1")
 set(ZAG_PROJECT "Zag")
 
 # ---------------------------------------------------------------------------
@@ -147,8 +145,6 @@ set(ZAG_COMPILER_SOURCES
     compiler/types/types.c
     compiler/semantic/semantic.c
     compiler/modules/modules.c
-    compiler/cache/cache.c
-    compiler/incremental/incremental.c
     compiler/zir/zir.c
     compiler/llvm/backend.c
     compiler/optimizer/optimizer.c
@@ -166,7 +162,7 @@ endif()
 target_compile_definitions(zag PRIVATE
     ZAG_VERSION_STRING="${ZAG_VERSION}")
 target_include_directories(zag PRIVATE ${LLVM_INCLUDE_DIR})
-target_link_libraries(zag PRIVATE ${ZAG_LLVM_LINK_LIBS} Threads::Threads)
+target_link_libraries(zag PRIVATE ${ZAG_LLVM_LINK_LIBS})
 
 # ---------------------------------------------------------------------------
 # Runtime library (C). Both a static library and the plain sources are made
@@ -206,7 +202,6 @@ else()
     target_compile_options(zagcore PRIVATE -Wall -Wextra)
 endif()
 target_compile_definitions(zagcore PUBLIC ZAG_VERSION_STRING="${ZAG_VERSION}")
-target_link_libraries(zagcore PUBLIC ${ZAG_LLVM_LINK_LIBS} Threads::Threads)
 
 target_link_libraries(zag PRIVATE zagcore ${ZAG_LLVM_LINK_LIBS})
 
@@ -222,15 +217,6 @@ endforeach()
 add_executable(zagtest tests/integration/harness.c)
 target_include_directories(zagtest PRIVATE compiler)
 add_test(NAME zag_integration COMMAND zagtest $<TARGET_FILE:zag> ${CMAKE_SOURCE_DIR}/tests/integration)
-
-# Incremental-cache and ownership regression tests (Python 3).
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME zag_incremental
-             COMMAND ${Python3_EXECUTABLE}
-                     ${CMAKE_SOURCE_DIR}/tests/incremental/incremental_test.py
-                     $<TARGET_FILE:zag> ${CMAKE_SOURCE_DIR})
-endif()
 
 # ---------------------------------------------------------------------------
 # Installation

@@ -1,4 +1,4 @@
-/* parser.c - recursive-descent parser for Zag v0.0.2.
+/* parser.c - recursive-descent parser for Zag v0.0.1.
  *
  * Grammar (in spirit):
  *   program  := (import | struct | extern fn | fn)* EOF
@@ -52,13 +52,9 @@ static void synchronize(Parser *p, const TokKind *stops, size_t nstops) {
 
 static void prog_add_decl(Parser *p, Decl *d) {
     Program *prog = p->prog;
-    if (prog->ndecls == prog->decls_cap) {
-        size_t ncap = prog->decls_cap ? prog->decls_cap * 2 : 16;
-        Decl **nd = (Decl **)arena_alloc(p->arena, ncap * sizeof(Decl *));
-        if (prog->ndecls) memcpy(nd, prog->decls, prog->ndecls * sizeof(Decl *));
-        prog->decls = nd;
-        prog->decls_cap = ncap;
-    }
+    prog->decls = (Decl **)arena_resize(p->arena, prog->decls,
+                                        prog->ndecls * sizeof(Decl *),
+                                        (prog->ndecls + 1) * sizeof(Decl *));
     prog->decls[prog->ndecls++] = d;
 }
 
@@ -67,7 +63,7 @@ static char *ident_text(Parser *p, Token *t) {
         diag_error(p->diag, t->loc, "expected identifier, found %s", tok_kind_name(t->kind));
         return NULL;
     }
-    return arena_intern(p->arena, t->text, t->text_len);
+    return arena_strndup(p->arena, t->text, t->text_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -78,7 +74,7 @@ static Type *parse_type(Parser *p) {
     Token *t = cur(p);
     if (t->kind == TOK_IDENT) {
         advance(p);
-        char *name = arena_intern(p->arena, t->text, t->text_len);
+        char *name = arena_strndup(p->arena, t->text, t->text_len);
         Type *prim = type_from_name(p->arena, name);
         if (prim) return prim;
         /* named (struct) type; resolved during semantic analysis */
@@ -192,8 +188,7 @@ static Expr *parse_primary(Parser *p) {
     case TOK_STRING: {
         advance(p);
         Expr *e = expr_new(p->arena, EX_STRING, t->loc);
-        /* token buffers may live in a temporary lexer arena */
-        e->u.strlit.str = arena_memdup(p->arena, t->str_val ? t->str_val : "", t->str_len + 1);
+        e->u.strlit.str = t->str_val;
         e->u.strlit.len = t->str_len;
         return e;
     }
@@ -206,7 +201,7 @@ static Expr *parse_primary(Parser *p) {
     case TOK_IDENT: {
         advance(p);
         Expr *e = expr_new(p->arena, EX_IDENT, t->loc);
-        e->u.ident.name = arena_intern(p->arena, t->text, t->text_len);
+        e->u.ident.name = arena_strndup(p->arena, t->text, t->text_len);
         return e;
     }
     case TOK_LPAREN: {
@@ -330,18 +325,13 @@ static Expr *parse_postfix(Parser *p) {
         if (t->kind == TOK_LPAREN) {
             advance(p);
             Expr **args = NULL;
-            size_t nargs = 0, argcap = 0;
+            size_t nargs = 0;
             if (!check(p, TOK_RPAREN)) {
                 do {
                     Expr *a = parse_expr(p);
                     if (a) {
-                        if (nargs == argcap) {
-                            size_t ncap = argcap ? argcap * 2 : 4;
-                            Expr **na = (Expr **)arena_alloc(p->arena, ncap * sizeof(Expr *));
-                            if (nargs) memcpy(na, args, nargs * sizeof(Expr *));
-                            args = na;
-                            argcap = ncap;
-                        }
+                        args = (Expr **)arena_resize(p->arena, args,
+                                                      nargs * sizeof(Expr *), (nargs + 1) * sizeof(Expr *));
                         args[nargs++] = a;
                     }
                 } while (match(p, TOK_COMMA));
@@ -388,7 +378,7 @@ static Expr *parse_postfix(Parser *p) {
             }
             Expr *f = expr_new(p->arena, EX_FIELD, t->loc);
             f->u.field.base = e;
-            f->u.field.name = arena_intern(p->arena, name->text, name->text_len);
+            f->u.field.name = arena_strndup(p->arena, name->text, name->text_len);
             e = f;
             continue;
         }
@@ -760,7 +750,7 @@ static void parse_import(Parser *p, Token *kw) {
         match(p, TOK_SEMI);
         return;
     }
-    char *name = arena_intern(p->arena, prev(p)->text, prev(p)->text_len);
+    char *name = arena_strndup(p->arena, prev(p)->text, prev(p)->text_len);
     if (!match(p, TOK_SEMI))
         diag_error(p->diag, cur(p)->loc, "expected ';' after import statement");
     Decl *d = decl_new(p->arena, DECL_IMPORT, kw->loc);
