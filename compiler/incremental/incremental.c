@@ -12,6 +12,11 @@
  * inconsistent entry, a changed interface) falls back to the classic full
  * pipeline for that run. The fallback is slower but never accepts stale data.
  */
+#if defined(__APPLE__)
+/* Darwin extensions such as sysctlbyname are hidden by strict
+ * _POSIX_C_SOURCE unless the full C namespace is requested. */
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "incremental.h"
 
@@ -39,14 +44,21 @@ static int auto_jobs(void) {
 #include <time.h>
 #include <unistd.h>
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 static int auto_jobs(void) {
+#if defined(__APPLE__)
+    int n = 0;
+    size_t len = sizeof n;
+    if (sysctlbyname("hw.ncpu", &n, &len, NULL, 0) != 0) n = 1;
+#else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1) n = 1;
     FILE *f = fopen("/proc/meminfo", "r");
     if (f) {
         char line[256];
@@ -59,6 +71,8 @@ static int auto_jobs(void) {
         }
         fclose(f);
     }
+#endif
+    if (n < 1) n = 1;
     if (n > 8) n = 8;
     return (int)n;
 }
