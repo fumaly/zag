@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-set(ZAG_VERSION "0.0.2")
+set(ZAG_VERSION "0.0.3")
 set(ZAG_PROJECT "Zag")
 
 # ---------------------------------------------------------------------------
@@ -230,6 +230,20 @@ if(Python3_Interpreter_FOUND)
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_SOURCE_DIR}/tests/incremental/incremental_test.py
                      $<TARGET_FILE:zag> ${CMAKE_SOURCE_DIR})
+
+    # Documentation: every relative link resolves, no removed page is cited,
+    # versions agree.
+    add_test(NAME zag_docs
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_SOURCE_DIR}/tests/docs/check_links.py
+                     ${CMAKE_SOURCE_DIR})
+
+    # Agent skill: frontmatter, references, and every example compiled and run
+    # with the compiler built here.
+    add_test(NAME zag_skill
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_SOURCE_DIR}/skills/zag/validate.py
+                     --zag $<TARGET_FILE:zag>)
 endif()
 
 # ---------------------------------------------------------------------------

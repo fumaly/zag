@@ -1,0 +1,28 @@
+struct Point {
+    x: f64,
+    y: f64
+}
+
+struct Player {
+    name: str,
+    health: i32
+}
+
+fn distance(p: Point) -> f64 {
+    return p.x * p.x + p.y * p.y;
+}
+
+fn main() -> i32 {
+    let a = Point { x: 3.0, y: 4.0 };
+    print(distance(a));
+
+    mut b = a;
+    b.x = 0.0;
+    print(a.x);
+    print(b.x);
+
+    let p = Player { name: "Ada", health: 100 };
+    print(p.name);
+    print(p.health);
+    return 0;
+}

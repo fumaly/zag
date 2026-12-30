@@ -63,8 +63,7 @@ ZAGRT_API void *zag_memory_realloc(void *p, long long n);
 
 /* strings (internal helpers) */
 ZAGRT_API unsigned char *zag_str_concat(const char *a, long long alen,
-                                         const char *b, long long blen,
-                                         long long *outlen);
+                                        const char *b, long long blen);
 ZAGRT_API unsigned char zag_str_eq(const char *a, long long alen,
                                    const char *b, long long blen);
 ZAGRT_API unsigned char zag_str_contains(const char *h, long long hl,

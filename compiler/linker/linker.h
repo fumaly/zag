@@ -21,4 +21,8 @@ int linker_link(Arena *arena, Diag *diag, const LinkOptions *opts);
 /* Finds the C runtime sources for the zag executable. */
 char **linker_find_runtime_sources(Arena *arena, size_t *count);
 
+/* Runs a program without a shell. Returns its exit status, or -1 if the
+ * process could not be started. `argv` must be NULL-terminated. */
+int linker_run(char *const argv[]);
+
 #endif /* ZAG_LINKER_H */

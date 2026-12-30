@@ -95,7 +95,7 @@ static Module *module_register(ModuleLoader *ml, const char *name, const char *p
         Decl *d = prog->decls[i];
         if (d->kind == DECL_FN) {
             FnDecl *fd = d->u.fn;
-            fd->qualname = arena_sprintf(ml->arena, "%s.%s", name, fd->name);
+            fd->qualname = arena_concat3(ml->arena, name, ".", fd->name);
             if (m->nfns == m->fns_cap) {
                 size_t ncap = m->fns_cap ? m->fns_cap * 2 : 16;
                 FnDecl **nf = (FnDecl **)arena_alloc(ml->arena, ncap * sizeof(FnDecl *));
@@ -106,7 +106,7 @@ static Module *module_register(ModuleLoader *ml, const char *name, const char *p
             m->fns[m->nfns++] = fd;
         } else if (d->kind == DECL_STRUCT) {
             StructDecl *sd = d->u.st;
-            sd->qualname = arena_sprintf(ml->arena, "%s.%s", name, sd->name);
+            sd->qualname = arena_concat3(ml->arena, name, ".", sd->name);
             if (m->nstructs == m->structs_cap) {
                 size_t ncap = m->structs_cap ? m->structs_cap * 2 : 16;
                 StructDecl **ns = (StructDecl **)arena_alloc(ml->arena, ncap * sizeof(StructDecl *));

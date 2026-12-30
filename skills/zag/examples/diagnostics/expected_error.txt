@@ -1,0 +1,1 @@
+main.zag:3:22: error: variable 'total' declared as i32, initializer has type i64

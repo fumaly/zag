@@ -6,8 +6,7 @@
 #include <string.h>
 
 unsigned char *zag_str_concat(const char *a, long long alen,
-                              const char *b, long long blen,
-                              long long *outlen) {
+                              const char *b, long long blen) {
     if (alen < 0) alen = 0;
     if (blen < 0) blen = 0;
     size_t n = (size_t)(alen + blen);
@@ -18,7 +17,6 @@ unsigned char *zag_str_concat(const char *a, long long alen,
     }
     if (alen) memcpy(p, a, (size_t)alen);
     if (blen) memcpy(p + alen, b, (size_t)blen);
-    *outlen = (long long)n;
     return p;
 }
 
@@ -27,9 +25,9 @@ unsigned char *zag_str_concat(const char *a, long long alen,
  * into amortized O(n) instead of leaking every intermediate string. */
 unsigned char *zag_str_concat_owned(const char *a, long long alen,
                                     const char *b, long long blen,
-                                    long long *outlen, unsigned char a_owned) {
+                                    unsigned char a_owned) {
     if (!a_owned || !a)
-        return zag_str_concat(a, alen, b, blen, outlen);
+        return zag_str_concat(a, alen, b, blen);
     if (alen < 0) alen = 0;
     if (blen < 0) blen = 0;
     size_t n = (size_t)(alen + blen);
@@ -44,7 +42,6 @@ unsigned char *zag_str_concat_owned(const char *a, long long alen,
         free((void *)a);
     }
     if (blen) memcpy(p + alen, b, (size_t)blen);
-    *outlen = (long long)n;
     return p;
 }
 
@@ -73,9 +70,8 @@ long long zag_strings_len(const char *s, long long len) {
 void zag_strings_concat(ZagStr *out,
                         const char *a, long long alen,
                         const char *b, long long blen) {
-    long long outlen = 0;
-    out->ptr = zag_str_concat(a, alen, b, blen, &outlen);
-    out->len = outlen;
+    out->ptr = zag_str_concat(a, alen, b, blen);
+    out->len = (alen > 0 ? alen : 0) + (blen > 0 ? blen : 0);
 }
 
 unsigned char zag_strings_eq(const char *a, long long alen,

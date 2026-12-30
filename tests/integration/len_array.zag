@@ -1,0 +1,17 @@
+// len() works on strings and fixed-size arrays.
+
+fn main() -> i32 {
+    let a: [i32; 5] = [10, 20, 30, 40, 50];
+    let b: [i32; 1] = [7];
+    let s: str = "hello";
+    print(len(a));
+    print(len(b));
+    print(len(s));
+
+    mut sum: i32 = 0;
+    for i in 0..len(a) {
+        sum += a[i];
+    }
+    print(sum);
+    return 0;
+}

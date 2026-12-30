@@ -46,6 +46,16 @@ typedef struct Arena {
 Arena *arena_create(void);
 void arena_destroy(Arena *a);
 void arena_reset(Arena *a);   /* frees all but one small chunk for reuse */
+
+/* Mark/release for short-lived scratch work: everything allocated after the
+ * mark is reclaimed and the marked chunk rewinds to its previous fill. */
+typedef struct ArenaMark {
+    ArenaChunk *chunk;
+    size_t used;
+    size_t total;
+} ArenaMark;
+ArenaMark arena_mark(Arena *a);
+void arena_release(Arena *a, ArenaMark m);
 void *arena_alloc(Arena *a, size_t n);                 /* 16-byte aligned */
 void *arena_calloc(Arena *a, size_t n);                /* zeroed memory   */
 void *arena_resize(Arena *a, void *old, size_t oldn, size_t newn);
@@ -53,6 +63,12 @@ char *arena_memdup(Arena *a, const void *p, size_t n);
 char *arena_strdup(Arena *a, const char *s);
 char *arena_strndup(Arena *a, const char *s, size_t n);
 char *arena_sprintf(Arena *a, const char *fmt, ...);
+/* Concatenation without a format string. Declaration names are built per
+ * symbol, where vsnprintf costs more than the allocation it feeds. */
+char *arena_concat2(Arena *a, const char *s1, const char *s2);
+char *arena_concat3(Arena *a, const char *s1, const char *s2, const char *s3);
+char *arena_concat4(Arena *a, const char *s1, const char *s2, const char *s3,
+                    const char *s4);
 
 /* Interns a string for the lifetime of the arena. Repeated identifiers
  * return the same pointer, which cuts AST memory for large projects. */
@@ -89,6 +105,10 @@ void *strmap_get(StrMap *m, const char *key, size_t klen);
 void *strmap_get_cstr(StrMap *m, const char *key);
 /* Returns false when the key already exists (the old value is kept). */
 bool strmap_put(StrMap *m, const char *key, size_t klen, void *val);
+/* Inserts `val` or returns the value already stored. `inserted` reports
+ * which happened; hashing the key once instead of once per call. */
+void *strmap_put_or_get(StrMap *m, const char *key, size_t klen, void *val,
+                        bool *inserted);
 
 /* Growable typed array with an explicit capacity. `items` is arena-backed;
  * growth is amortized doubling, so n pushes allocate O(n) memory, not O(n^2).
@@ -130,6 +150,8 @@ typedef struct {
 } StrBuf;
 
 void sb_init(StrBuf *sb, Arena *arena);
+/* Ensures room for `extra` more bytes plus the terminator. */
+void sb_reserve(StrBuf *sb, size_t extra);
 void sb_putc(StrBuf *sb, char c);
 void sb_putn(StrBuf *sb, const char *s, size_t n);
 void sb_puts(StrBuf *sb, const char *s);
@@ -175,6 +197,13 @@ int write_entire_file(const char *path, const char *data, size_t len);
 int file_exists(const char *path);
 int dir_exists(const char *path);
 int mkdir_p(const char *path);
+/* Recursively deletes a file or directory. Best effort; ignores ENOENT. */
+int remove_tree(const char *path);
+
+/* Runs a program without a shell. `argv` is NULL-terminated. When
+ * `stdout_path` is set the child's stdout is redirected to that file.
+ * Returns the child's exit status, or -1 if it could not be started. */
+int run_program(char *const argv[], const char *stdout_path);
 
 /* ------------------------------------------------------------------ */
 /* Misc string helpers                                                  */

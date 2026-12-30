@@ -19,8 +19,14 @@ int optimizer_run(LLVMModuleRef mod, LLVMTargetMachineRef tm, int level, Diag *d
     const char *passes = optimizer_pass_string(level);
     if (!passes) return 0;
 
+    /* Verifying the module after every pass is a debug aid that costs far
+     * more than the passes themselves on large modules (measured 19x on a
+     * 30k-line project). Opt in with ZAG_VERIFY_IR=1 when changing codegen. */
+    const char *verify = getenv("ZAG_VERIFY_IR");
+    bool verify_each = verify && verify[0] == '1' && verify[1] == '\0';
+
     LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
-    LLVMPassBuilderOptionsSetVerifyEach(opts, 1);
+    LLVMPassBuilderOptionsSetVerifyEach(opts, verify_each ? 1 : 0);
     LLVMErrorRef err = LLVMRunPasses(mod, passes, tm, opts);
     LLVMDisposePassBuilderOptions(opts);
     if (err) {

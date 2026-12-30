@@ -118,8 +118,10 @@ StructDecl *sem_find_struct(Sem *s, const char *name) {
 }
 
 static void register_fn(Sem *s, FnDecl *fd) {
-    FnDecl *other = sem_find_fn(s, fd->qualname);
-    if (other) {
+    bool inserted = false;
+    FnDecl *other = (FnDecl *)strmap_put_or_get(&s->fn_map, fd->qualname,
+                                                strlen(fd->qualname), fd, &inserted);
+    if (!inserted && other != fd) {
         diag_error(s->diag, fd->loc, "duplicate function '%s'", fd->qualname);
         diag_hint(s->diag, "first declared at %s:%d:%d",
                   other->loc.file ? other->loc.file : "?", other->loc.line, other->loc.col);
@@ -133,19 +135,16 @@ static void register_fn(Sem *s, FnDecl *fd) {
         s->fns_cap = ncap;
     }
     s->fns[s->nfns++] = fd;
-    strmap_put(&s->fn_map, fd->qualname, strlen(fd->qualname), fd);
 }
 
 static void register_struct(Sem *s, StructDecl *sd) {
-    StructDecl *other = sem_find_struct(s, sd->name);
-    if (other) {
+    bool inserted = false;
+    StructDecl *other = (StructDecl *)strmap_put_or_get(&s->struct_map, sd->name,
+                                                        strlen(sd->name), sd, &inserted);
+    if (!inserted && other != sd) {
         diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->name);
         diag_hint(s->diag, "first declared at %s:%d:%d",
                   other->loc.file ? other->loc.file : "?", other->loc.line, other->loc.col);
-        return;
-    }
-    if (sd->qualname && sem_find_struct(s, sd->qualname)) {
-        diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->qualname);
         return;
     }
     if (s->nstructs == s->structs_cap) {
@@ -156,9 +155,12 @@ static void register_struct(Sem *s, StructDecl *sd) {
         s->structs_cap = ncap;
     }
     s->structs[s->nstructs++] = sd;
-    strmap_put(&s->struct_map, sd->name, strlen(sd->name), sd);
-    if (sd->qualname && strcmp(sd->qualname, sd->name) != 0)
-        strmap_put(&s->struct_map, sd->qualname, strlen(sd->qualname), sd);
+    if (sd->qualname && strcmp(sd->qualname, sd->name) != 0) {
+        bool ins2 = false;
+        StructDecl *q = (StructDecl *)strmap_put_or_get(&s->struct_map, sd->qualname,
+                                                        strlen(sd->qualname), sd, &ins2);
+        if (!ins2 && q != sd) diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->qualname);
+    }
 }
 
 static bool is_module_name(Sem *s, const char *name) {
@@ -311,9 +313,9 @@ static Type *check_builtin_call(Sem *s, Expr *e, int which) {
         }
         Type *t = check_expr(s, e->u.call.args[0], NULL);
         if (!t) return ty_usize();
-        if (!type_is_str(t)) {
+        if (!type_is_str(t) && !type_is_array(t)) {
             diag_error(s->diag, e->u.call.args[0]->loc,
-                       "len expects a str, got %s", type_name(t));
+                       "len expects a str or an array, got %s", type_name(t));
             return ty_usize();
         }
         return ty_usize();
@@ -442,7 +444,7 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
         }
 
         if (is_module_name(s, mod)) {
-            FnDecl *fd = sem_find_fn(s, arena_sprintf(s->arena, "%s.%s", mod, fname));
+            FnDecl *fd = sem_find_fn(s, arena_concat3(s->arena, mod, ".", fname));
             if (!fd) {
                 diag_error(s->diag, e->loc, "module '%s' has no function '%s'", mod, fname);
                 return NULL;
@@ -690,7 +692,7 @@ static Type *check_cast(Sem *s, Expr *e, Type *expected) {
     bool ok = (type_is_numeric(from) || type_is_bool(from)) &&
               (type_is_numeric(to) || type_is_bool(to));
     if (!ok) {
-        diag_error(s->diag, e->loc, "cannot cast %s to %s (only numeric casts are supported in v0.0.2)",
+        diag_error(s->diag, e->loc, "cannot cast %s to %s (only numeric and bool casts are supported)",
                    type_name(from), type_name(to));
         return NULL;
     }
@@ -848,7 +850,7 @@ static Type *check_binary(Sem *s, Expr *e, Type *expected) {
             return NULL;
         }
         if (op == BIN_MOD) {
-            diag_error(s->diag, e->loc, "'%%' is not defined for floats in v0.0.2");
+            diag_error(s->diag, e->loc, "'%%' is not defined for floats");
             return NULL;
         }
         if (cmp_op || eq_op) return ty_bool();
@@ -979,7 +981,7 @@ static void check_var_decl(Sem *s, Stmt *st) {
     }
     if (!st->u.var.init) {
         diag_error(s->diag, st->loc, "variable '%s' must be initialized at declaration", st->u.var.name);
-        diag_hint(s->diag, "v0.0.2 has no uninitialized variables; use `let x: T = value;`");
+        diag_hint(s->diag, "no uninitialized variables; use `let x: T = value;`");
         return;
     }
     Type *it = check_expr(s, st->u.var.init, annotated);
@@ -1275,7 +1277,7 @@ void sem_register_module(Sem *s, Module *m) {
     for (size_t i = 0; i < m->nfns; i++) {
         FnDecl *fd = m->fns[i];
         /* extern decls in std modules use a fixed symbol: zag_<mod>_<fn> */
-        fd->symbol = arena_sprintf(s->arena, "zag_%s_%s", m->name, fd->name);
+        fd->symbol = arena_concat4(s->arena, "zag_", m->name, "_", fd->name);
         register_fn(s, fd);
     }
     for (size_t i = 0; i < m->nstructs; i++)
@@ -1315,7 +1317,7 @@ void sem_register_root(Sem *s, Module *m) {
                        "'extern fn' declarations are only allowed inside standard-library modules");
             continue;
         }
-        fd->symbol = !strcmp(fd->name, "main") ? "main" : arena_sprintf(s->arena, "zagfn_%s", fd->name);
+        fd->symbol = !strcmp(fd->name, "main") ? "main" : arena_concat2(s->arena, "zagfn_", fd->name);
         register_fn(s, fd);
     }
     for (size_t i = 0; i < m->nstructs; i++) {
@@ -1336,7 +1338,7 @@ void sem_register_program(Sem *s, Program *prog) {
                            "'extern fn' declarations are only allowed inside standard-library modules");
                 continue;
             }
-            fd->symbol = !strcmp(fd->name, "main") ? "main" : arena_sprintf(s->arena, "zagfn_%s", fd->name);
+            fd->symbol = !strcmp(fd->name, "main") ? "main" : arena_concat2(s->arena, "zagfn_", fd->name);
             register_fn(s, fd);
         } else if (d->kind == DECL_STRUCT) {
             StructDecl *sd = d->u.st;

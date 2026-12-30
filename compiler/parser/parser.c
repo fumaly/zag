@@ -1,4 +1,4 @@
-/* parser.c - recursive-descent parser for Zag v0.0.2.
+/* parser.c - recursive-descent parser for Zag. 
  *
  * Grammar (in spirit):
  *   program  := (import | struct | extern fn | fn)* EOF

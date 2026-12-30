@@ -1,0 +1,19 @@
+fn main() -> i32 {
+    let name: str = "Zag";
+    let answer: i32 = 42;
+    mut counter: i32 = 0;
+    let ratio: f64 = 1.5;
+    let big: i64 = 10000000000;
+    let flag: bool = true;
+
+    counter += 1;
+    counter += 1;
+
+    print(name);
+    print(answer);
+    print(counter);
+    print(ratio);
+    print(big);
+    print(flag);
+    return 0;
+}

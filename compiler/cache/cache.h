@@ -95,6 +95,9 @@ bool cache_materialize(CacheDB *db, CacheEntry *e, Module *m, Sem *s);
 uint64_t cache_interface_hash(Arena *arena, Module *m);
 void cache_interface_hashes(Arena *arena, Module *m, uint64_t *bytes_hash,
                             uint64_t *merkle_hash);
+/* Merkle half of the interface hash when the canonical interface bytes are
+ * already hashed (an entry stores that value, so loading need not re-encode). */
+uint64_t cache_merkle_hash(Arena *arena, Module *m, uint64_t bytes_hash);
 
 uint64_t cache_body_fingerprint(uint64_t content_hash, uint64_t iface_hash,
                                 uint64_t tag_hash, uint64_t context_hash);

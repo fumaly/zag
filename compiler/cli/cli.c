@@ -50,7 +50,7 @@
 #endif
 
 #ifndef ZAG_VERSION_STRING
-#define ZAG_VERSION_STRING "0.0.2"
+#define ZAG_VERSION_STRING "0.0.3"
 #endif
 
 #define EXIT_OK     0
@@ -213,35 +213,12 @@ static char *make_temp_dir(Arena *arena) {
 #endif
 }
 
-/* Best-effort removal of a private build/test directory. */
-static void remove_tree(const char *dir) {
-    if (!dir || !dir[0]) return;
-    char cmd[4096];
-#ifdef _WIN32
-    snprintf(cmd, sizeof cmd, "rmdir /s /q \"%s\"", dir);
-#else
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
-#endif
-    (void)system(cmd);
-}
-
-static int run_process(const char *path) {
-    char cmd[4096];
-#ifdef _WIN32
-    /* cmd /c strips the first and last quote when a command starts with a
-     * quoted executable; wrap the whole command to keep the quotes paired. */
-    snprintf(cmd, sizeof cmd, "\"\"%s\"\"", path);
-#else
-    snprintf(cmd, sizeof cmd, "\"%s\"", path);
-#endif
-    int rc = system(cmd);
-    if (rc == -1) return -1;
-#ifdef _WIN32
-    return rc;
-#else
-    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
-    return 1;
-#endif
+/* Runs the freshly built program. argv is just the executable path. */
+static int run_process(Arena *arena, const char *path) {
+    char *argv[2];
+    argv[0] = arena_strdup(arena, path);
+    argv[1] = NULL;
+    return run_program(argv, NULL);
 }
 
 /* The core pipeline. On success with `link`, returns the executable path in
@@ -308,7 +285,21 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
     char *obj_path = arena_sprintf(arena, "%s/%s.o", workdir, stem);
 #endif
     char *ir_path = arena_sprintf(arena, "%s/%s.ll", workdir, stem);
-    char *exe_path = arena_sprintf(arena, "%s/%s", workdir, exe_name);
+    /* An explicit -o that carries a directory is used as given, so
+     * `-o /tmp/app` and `-o out/app` mean what the user wrote. */
+    char *exe_path;
+    bool explicit_dir = strchr(exe_name, '/') != NULL
+#ifdef _WIN32
+                        || strchr(exe_name, '\\') != NULL
+#endif
+                        ;
+    if (explicit_dir) {
+        exe_path = exe_name;
+        char *exe_dir = path_dirname(arena, exe_path);
+        if (exe_dir && exe_dir[0] && !dir_exists(exe_dir)) mkdir_p(exe_dir);
+    } else {
+        exe_path = arena_sprintf(arena, "%s/%s", workdir, exe_name);
+    }
 
     BackendOptions bopts;
     memset(&bopts, 0, sizeof bopts);
@@ -567,7 +558,7 @@ static int cmd_build_run(int argc, char **argv, bool run) {
     char *exe = NULL;
     int rc = compile_file(a, diag, &req, &exe);
     if (rc == EXIT_OK && run && exe) {
-        rc = run_process(exe);
+        rc = run_process(a, exe);
     }
     if (req.temp_dir && req.temp_dir[0]) {
         /* best-effort cleanup of the private temp dir contents */
@@ -692,18 +683,10 @@ static int cmd_test(const char *dir) {
         }
         /* run with redirected stdout */
         char *outpath = arena_sprintf(a, "%s/stdout.txt", tmp);
-#ifdef _WIN32
-        char *cmdbuf = arena_sprintf(a, "\"\"%s\" > \"%s\"\"", exe, outpath);
-#else
-        char *cmdbuf = arena_sprintf(a, "\"%s\" > \"%s\"", exe, outpath);
-#endif
-        int prc = system(cmdbuf);
-        int code = 0;
-#ifdef _WIN32
-        code = prc;
-#else
-        if (WIFEXITED(prc)) code = WEXITSTATUS(prc);
-#endif
+        char *rargv[2];
+        rargv[0] = exe;
+        rargv[1] = NULL;
+        int code = run_program(rargv, outpath);
         char *actual = NULL; size_t actlen = 0;
         read_entire_file(a, outpath, &actual, &actlen);
 

@@ -1,0 +1,17 @@
+import strings;
+
+fn main() -> i32 {
+    let greeting: str = "hello";
+    let full: str = greeting + ", world";
+    print(full);
+    print(len(full));
+
+    print(strings.eq(greeting, "hello"));
+    print(strings.contains(full, "world"));
+
+    let word: str = full[0..5];
+    print(word);
+
+    free(full);
+    return 0;
+}

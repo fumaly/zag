@@ -79,7 +79,7 @@ static int auto_jobs(void) {
 #endif
 
 #ifndef ZAG_VERSION_STRING
-#define ZAG_VERSION_STRING "0.0.2"
+#define ZAG_VERSION_STRING "0.0.3"
 #endif
 
 typedef struct IncMod {
@@ -229,11 +229,11 @@ static Module *make_module(Inc *in, Program *prog, const char *name,
         Decl *d = prog->decls[i];
         if (d->kind == DECL_FN) {
             FnDecl *fd = d->u.fn;
-            fd->qualname = is_root ? fd->name : arena_sprintf(a, "%s.%s", name, fd->name);
+            fd->qualname = is_root ? fd->name : arena_concat3(a, name, ".", fd->name);
             mod_push_fn(a, m, fd);
         } else if (d->kind == DECL_STRUCT) {
             StructDecl *sd = d->u.st;
-            sd->qualname = is_root ? sd->name : arena_sprintf(a, "%s.%s", name, sd->name);
+            sd->qualname = is_root ? sd->name : arena_concat3(a, name, ".", sd->name);
             mod_push_struct(a, m, sd);
         }
     }
@@ -256,11 +256,11 @@ static void annotate_program(Inc *in, Program *prog, const char *name, bool is_r
         if (d->kind == DECL_FN) {
             FnDecl *fd = d->u.fn;
             if (!fd->qualname)
-                fd->qualname = is_root ? fd->name : arena_sprintf(a, "%s.%s", name, fd->name);
+                fd->qualname = is_root ? fd->name : arena_concat3(a, name, ".", fd->name);
         } else if (d->kind == DECL_STRUCT) {
             StructDecl *sd = d->u.st;
             if (!sd->qualname)
-                sd->qualname = is_root ? sd->name : arena_sprintf(a, "%s.%s", name, sd->name);
+                sd->qualname = is_root ? sd->name : arena_concat3(a, name, ".", sd->name);
         }
     }
 }
@@ -273,11 +273,11 @@ static char *resolve_import(Inc *in, const char *name, const char *from_dir,
                             Loc loc) {
     if (in->std_dir) {
         char *dir = path_join(in->arena, in->std_dir, name);
-        char *file = arena_sprintf(in->arena, "%s/%s.zag", dir, name);
+        char *file = arena_concat4(in->arena, dir, "/", name, ".zag");
         if (file_exists(file)) return file;
     }
     if (from_dir) {
-        char *file = arena_sprintf(in->arena, "%s/%s.zag", from_dir, name);
+        char *file = arena_concat4(in->arena, from_dir, "/", name, ".zag");
         if (file_exists(file)) return file;
     }
     diag_error(in->diag, loc, "module '%s' not found", name);
@@ -414,6 +414,18 @@ static MvResult manifest_verify(Inc *in, const Manifest *man, int jobs) {
 
 static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_root);
 
+/* Slow self-check: re-encode a decoded interface and compare hashes. The
+ * default path trusts the stored hash over the entry bytes, which the entry
+ * checksum already covers. Set ZAG_CACHE_VERIFY=1 to also prove that the
+ * encoder and decoder agree; the test suite runs with it enabled. */
+static bool cache_round_trip_ok(Inc *in, Module *m, uint64_t expected) {
+    const char *env = getenv("ZAG_CACHE_VERIFY");
+    if (!env || env[0] != '1') return true;
+    uint64_t re = 0;
+    cache_interface_hashes(in->arena, m, &re, NULL);
+    return re == expected;
+}
+
 static IncMod *inc_load_import(Inc *in, const char *name, const char *from_dir,
                                Loc loc) {
     IncMod *m = (IncMod *)strmap_get_cstr(&in->by_name, name);
@@ -486,9 +498,13 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
             mod->import_hashes = m->import_hashes;
             fill_import_hashes(m);
             if (cache_materialize(in->cache, e, mod, in->sem)) {
-                uint64_t ibh = 0, ih = 0;
-                cache_interface_hashes(in->arena, mod, &ibh, &ih);
-                if (ibh == e->iface_bytes_hash) {
+                /* The entry stores the hash of its canonical interface
+                 * bytes; re-encoding the decoded declarations would repeat
+                 * the full interface walk for every dependency. Verify the
+                 * stored byte range instead. */
+                uint64_t ibh = zag_hash64(e->raw + e->iface_off, e->iface_len);
+                uint64_t ih = cache_merkle_hash(in->arena, mod, ibh);
+                if (ibh == e->iface_bytes_hash && cache_round_trip_ok(in, mod, ibh)) {
                     if (is_root) sem_register_root(in->sem, mod);
                     else sem_register_module(in->sem, mod);
                     m->mod = mod;

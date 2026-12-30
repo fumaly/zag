@@ -18,18 +18,31 @@
 /* little-endian encoding helpers                                       */
 /* ------------------------------------------------------------------ */
 
-static void put8(StrBuf *b, uint8_t v) { sb_putn(b, (const char *)&v, 1); }
+/* Fields are written directly into the buffer: the interface encoder emits
+ * millions of these on large projects and sb_putn would copy twice. */
+static void put8(StrBuf *b, uint8_t v) {
+    sb_reserve(b, 1);
+    b->data[b->len++] = (char)v;
+    b->data[b->len] = '\0';
+}
 
 static void put32(StrBuf *b, uint32_t v) {
-    unsigned char x[4] = {(unsigned char)(v), (unsigned char)(v >> 8),
-                          (unsigned char)(v >> 16), (unsigned char)(v >> 24)};
-    sb_putn(b, (const char *)x, 4);
+    sb_reserve(b, 4);
+    unsigned char *p = (unsigned char *)b->data + b->len;
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+    b->len += 4;
+    b->data[b->len] = '\0';
 }
 
 static void put64(StrBuf *b, uint64_t v) {
-    unsigned char x[8];
-    for (int i = 0; i < 8; i++) x[i] = (unsigned char)(v >> (8 * i));
-    sb_putn(b, (const char *)x, 8);
+    sb_reserve(b, 8);
+    unsigned char *p = (unsigned char *)b->data + b->len;
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+    b->len += 8;
+    b->data[b->len] = '\0';
 }
 
 static void put_str(StrBuf *b, const char *s) {
@@ -203,14 +216,8 @@ static int cmp_dep(const void *a, const void *b) {
     return strcmp(*sa, *sb);
 }
 
-void cache_interface_hashes(Arena *a, Module *m, uint64_t *bytes_hash,
-                            uint64_t *merkle_hash) {
-    StrBuf b;
-    sb_init(&b, a);
-    encode_interface(a, m, &b);
-    uint64_t bh = zag_hash64(b.data ? b.data : "", b.len);
-    uint64_t h = bh;
-
+uint64_t cache_merkle_hash(Arena *a, Module *m, uint64_t bytes_hash) {
+    uint64_t h = bytes_hash;
     size_t n = m->nimports;
     const char **names = (const char **)arena_alloc(a, (n ? n : 1) * sizeof(char *));
     for (size_t i = 0; i < n; i++) names[i] = m->imports[i];
@@ -229,8 +236,19 @@ void cache_interface_hashes(Arena *a, Module *m, uint64_t *bytes_hash,
         }
         prev = names[i];
     }
+    return h;
+}
+
+void cache_interface_hashes(Arena *a, Module *m, uint64_t *bytes_hash,
+                            uint64_t *merkle_hash) {
+    ArenaMark mark = arena_mark(a);
+    StrBuf b;
+    sb_init(&b, a);
+    encode_interface(a, m, &b);
+    uint64_t bh = zag_hash64(b.data ? b.data : "", b.len);
     if (bytes_hash) *bytes_hash = bh;
-    if (merkle_hash) *merkle_hash = h;
+    if (merkle_hash) *merkle_hash = cache_merkle_hash(a, m, bh);
+    arena_release(a, mark);
 }
 
 uint64_t cache_interface_hash(Arena *a, Module *m) {
@@ -402,7 +420,7 @@ bool cache_materialize(CacheDB *db, CacheEntry *e, Module *m, Sem *s) {
         if (!c.ok || !name) return false;
         StructDecl *sd = (StructDecl *)arena_calloc(a, sizeof(StructDecl));
         sd->name = name;
-        sd->qualname = m->is_root ? name : arena_sprintf(a, "%s.%s", m->name, name);
+        sd->qualname = m->is_root ? name : arena_concat3(a, m->name, ".", name);
         sd->loc = i < ns ? slocs[i] : loc_make(NULL, 0, 0);
         uint32_t nfields = get32(&c);
         if (!c.ok || nfields > 1000000) return false;
@@ -445,7 +463,7 @@ bool cache_materialize(CacheDB *db, CacheEntry *e, Module *m, Sem *s) {
         FnDecl *fd = (FnDecl *)arena_calloc(a, sizeof(FnDecl));
         fd->name = get_str(&c, a);
         if (!c.ok || !fd->name) return false;
-        fd->qualname = m->is_root ? fd->name : arena_sprintf(a, "%s.%s", m->name, fd->name);
+        fd->qualname = m->is_root ? fd->name : arena_concat3(a, m->name, ".", fd->name);
         fd->is_extern = get8(&c) != 0;
         uint32_t np = get32(&c);
         if (!c.ok || np > 1000000) return false;
@@ -483,11 +501,16 @@ bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
                  bool body_capped, DiagEntry *diags, size_t ndiags,
                  uint64_t context_hash) {
     if (!db->enabled) return false;
+    /* Encoding buffers are scratch: release them so a cold check of a large
+     * project does not retain one entry-sized buffer per module (~100 MB at
+     * 3.6 M lines). */
+    ArenaMark mark = arena_mark(db->arena);
     Arena *a = db->arena;
 
     StrBuf iface;
     sb_init(&iface, a);
     encode_interface(a, m, &iface);
+    uint64_t iface_bytes_hash = zag_hash64(iface.data ? iface.data : "", iface.len);
 
     /* meta: source locations in the same canonical order */
     StrBuf meta;
@@ -521,14 +544,7 @@ bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
     put_str(&b, m->path ? m->path : "");
     put64(&b, m->content_hash);
     put64(&b, m->iface_hash);
-    uint64_t ibh = 0;
-    {
-        StrBuf tmp;
-        sb_init(&tmp, a);
-        encode_interface(a, m, &tmp);
-        ibh = zag_hash64(tmp.data ? tmp.data : "", tmp.len);
-    }
-    put64(&b, ibh);
+    put64(&b, iface_bytes_hash);
     put64(&b, context_hash);
     put8(&b, body_valid ? 1 : 0);
     put8(&b, body_ok ? 1 : 0);
@@ -558,27 +574,32 @@ bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
     sb_putn(&b, meta.data ? meta.data : "", meta.len);
     put64(&b, zag_hash64(b.data ? b.data : "", b.len));
 
+    bool ok = true;
     if (mkdir_p(db->dir) != 0 && !dir_exists(db->dir)) {
         db->stats.write_errors++;
-        return false;
-    }
-    char *ep = entry_path(a, db, m->path ? m->path : "");
-    char *tmp = arena_sprintf(a, "%s.tmp", ep);
-    remove(tmp);
-    if (write_entire_file(tmp, b.data ? b.data : "", b.len) != 0) {
-        db->stats.write_errors++;
-        return false;
-    }
-#if defined(_WIN32)
-    remove(ep);
-#endif
-    if (rename(tmp, ep) != 0) {
+        ok = false;
+    } else {
+        char *ep = entry_path(a, db, m->path ? m->path : "");
+        char *tmp = arena_sprintf(a, "%s.tmp", ep);
         remove(tmp);
-        db->stats.write_errors++;
-        return false;
+        if (write_entire_file(tmp, b.data ? b.data : "", b.len) != 0) {
+            db->stats.write_errors++;
+            ok = false;
+        } else {
+#if defined(_WIN32)
+            remove(ep);
+#endif
+            if (rename(tmp, ep) != 0) {
+                remove(tmp);
+                db->stats.write_errors++;
+                ok = false;
+            } else {
+                db->stats.writes++;
+            }
+        }
     }
-    db->stats.writes++;
-    return true;
+    arena_release(db->arena, mark);
+    return ok;
 }
 
 /* ---- manifest ----------------------------------------------------- */
@@ -591,6 +612,7 @@ bool cache_manifest_write(CacheDB *db, const char *root, bool complete,
                           uint64_t context_hash, const ManifestMod *mods,
                           size_t nmods, DiagEntry *diags, size_t ndiags) {
     if (!db->enabled) return false;
+    ArenaMark mark = arena_mark(db->arena);
     Arena *a = db->arena;
     StrBuf b;
     sb_init(&b, a);
@@ -644,8 +666,10 @@ bool cache_manifest_write(CacheDB *db, const char *root, bool complete,
     if (rename(tmp, mp) != 0) {
         remove(tmp);
         db->stats.write_errors++;
+        arena_release(db->arena, mark);
         return false;
     }
+    arena_release(db->arena, mark);
     return true;
 }
 

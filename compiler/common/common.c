@@ -7,7 +7,10 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
 #define mkdir(path, mode) _mkdir(path)
+#else
+#include <dirent.h>
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -77,6 +80,24 @@ void arena_reset(Arena *a) {
     a->total = 0;
 }
 
+ArenaMark arena_mark(Arena *a) {
+    ArenaMark m;
+    m.chunk = a->chunks;
+    m.used = a->chunks ? a->chunks->used : 0;
+    m.total = a->total;
+    return m;
+}
+
+void arena_release(Arena *a, ArenaMark m) {
+    while (a->chunks && a->chunks != m.chunk) {
+        ArenaChunk *n = a->chunks->next;
+        free(a->chunks);
+        a->chunks = n;
+    }
+    if (a->chunks) a->chunks->used = m.used;
+    a->total = m.total;
+}
+
 void *arena_alloc(Arena *a, size_t n) {
     n = (n + 15) & ~(size_t)15;   /* keep 16-byte alignment */
     ArenaChunk *c = a->chunks;
@@ -124,17 +145,52 @@ char *arena_strndup(Arena *a, const char *s, size_t n) {
 }
 
 char *arena_sprintf(Arena *a, const char *fmt, ...) {
+    /* Most formatted strings are short symbol or path names: format into a
+     * stack buffer so the common case needs one vsnprintf, not two. */
+    char stackbuf[256];
     va_list ap;
     va_start(ap, fmt);
-    va_list ap2;
-    va_copy(ap2, ap);
-    int need = vsnprintf(NULL, 0, fmt, ap);
+    int need = vsnprintf(stackbuf, sizeof stackbuf, fmt, ap);
     va_end(ap);
-    if (need < 0) { va_end(ap2); return arena_strdup(a, ""); }
+    if (need < 0) return arena_strdup(a, "");
+    if ((size_t)need < sizeof stackbuf)
+        return arena_memdup(a, stackbuf, (size_t)need + 1);
     char *buf = (char *)arena_alloc(a, (size_t)need + 1);
-    vsnprintf(buf, (size_t)need + 1, fmt, ap2);
-    va_end(ap2);
+    va_start(ap, fmt);
+    vsnprintf(buf, (size_t)need + 1, fmt, ap);
+    va_end(ap);
     return buf;
+}
+
+static char *arena_concat(Arena *a, const char *const *parts, size_t n) {
+    size_t total = 1;
+    for (size_t i = 0; i < n; i++) total += parts[i] ? strlen(parts[i]) : 0;
+    char *buf = (char *)arena_alloc(a, total);
+    char *p = buf;
+    for (size_t i = 0; i < n; i++) {
+        if (!parts[i]) continue;
+        size_t len = strlen(parts[i]);
+        memcpy(p, parts[i], len);
+        p += len;
+    }
+    *p = '\0';
+    return buf;
+}
+
+char *arena_concat2(Arena *a, const char *s1, const char *s2) {
+    const char *parts[] = {s1, s2};
+    return arena_concat(a, parts, 2);
+}
+
+char *arena_concat3(Arena *a, const char *s1, const char *s2, const char *s3) {
+    const char *parts[] = {s1, s2, s3};
+    return arena_concat(a, parts, 3);
+}
+
+char *arena_concat4(Arena *a, const char *s1, const char *s2, const char *s3,
+                    const char *s4) {
+    const char *parts[] = {s1, s2, s3, s4};
+    return arena_concat(a, parts, 4);
 }
 
 /* ------------------------------------------------------------------ */
@@ -199,6 +255,8 @@ uint64_t zag_hash64(const void *data, size_t len) {
 /* String interning                                                     */
 /* ------------------------------------------------------------------ */
 
+static void strmap_rehash(StrMap *m, size_t ncap);
+
 char *arena_intern(Arena *a, const char *s, size_t n) {
     StrMap *m = (StrMap *)a->intern;
     if (!m) {
@@ -206,11 +264,26 @@ char *arena_intern(Arena *a, const char *s, size_t n) {
         strmap_init(m, a);
         a->intern = m;
     }
-    void *hit = strmap_get(m, s, n);
-    if (hit) return (char *)hit;
-    char *copy = arena_strndup(a, s, n);
-    strmap_put(m, copy, n, copy);
-    return copy;
+    if (m->cap == 0 || (m->count + 1) * 4 >= m->cap * 3)
+        strmap_rehash(m, m->cap ? m->cap * 2 : 256);
+    /* one hash per identifier occurrence: probe, then insert the copy */
+    uint64_t h = zag_hash64(s, n);
+    size_t i = h & (m->cap - 1);
+    for (;;) {
+        StrMapSlot *slot = &m->slots[i];
+        if (!slot->key) {
+            char *copy = arena_strndup(a, s, n);
+            slot->key = copy;
+            slot->klen = n;
+            slot->hash = h;
+            slot->val = copy;
+            m->count++;
+            return copy;
+        }
+        if (slot->hash == h && slot->klen == n && memcmp(slot->key, s, n) == 0)
+            return (char *)slot->val;
+        i = (i + 1) & (m->cap - 1);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -252,6 +325,31 @@ void *strmap_get(StrMap *m, const char *key, size_t klen) {
 
 void *strmap_get_cstr(StrMap *m, const char *key) {
     return strmap_get(m, key, strlen(key));
+}
+
+void *strmap_put_or_get(StrMap *m, const char *key, size_t klen, void *val,
+                        bool *inserted) {
+    if (m->cap == 0 || (m->count + 1) * 4 >= m->cap * 3)
+        strmap_rehash(m, m->cap ? m->cap * 2 : 16);
+    uint64_t h = zag_hash64(key, klen);
+    size_t i = h & (m->cap - 1);
+    for (;;) {
+        StrMapSlot *s = &m->slots[i];
+        if (!s->key) {
+            s->key = key;
+            s->klen = klen;
+            s->hash = h;
+            s->val = val;
+            m->count++;
+            if (inserted) *inserted = true;
+            return val;
+        }
+        if (s->hash == h && s->klen == klen && memcmp(s->key, key, klen) == 0) {
+            if (inserted) *inserted = false;
+            return s->val;
+        }
+        i = (i + 1) & (m->cap - 1);
+    }
 }
 
 bool strmap_put(StrMap *m, const char *key, size_t klen, void *val) {
@@ -316,6 +414,8 @@ static void sb_grow(StrBuf *sb, size_t need) {
     sb->data = nd;
     sb->cap = ncap;
 }
+
+void sb_reserve(StrBuf *sb, size_t extra) { sb_grow(sb, extra); }
 
 void sb_init(StrBuf *sb, Arena *arena) {
     sb->data = NULL;
@@ -425,22 +525,29 @@ int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *ou
 #include <errno.h>
 
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
+    /* Reads until EOF instead of stat-ing first: one less syscall per file,
+     * which matters when a warm check hashes thousands of small sources. The
+     * buffer is thread-local and reused, so repeated calls do not allocate. */
     static _Thread_local unsigned char *buf;
     static _Thread_local size_t cap;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); return -1; }
-    size_t n = (size_t)st.st_size;
-    if (n > cap) {
-        unsigned char *nb = (unsigned char *)realloc(buf, n ? n : 1);
+    if (cap < 65536) {
+        unsigned char *nb = (unsigned char *)realloc(buf, 65536);
         if (!nb) { close(fd); return -1; }
         buf = nb;
-        cap = n ? n : 1;
+        cap = 65536;
     }
     size_t off = 0;
-    while (off < n) {
-        ssize_t got = read(fd, buf + off, n - off);
+    for (;;) {
+        if (off == cap) {
+            size_t ncap = cap * 2;
+            unsigned char *nb = (unsigned char *)realloc(buf, ncap);
+            if (!nb) { close(fd); return -1; }
+            buf = nb;
+            cap = ncap;
+        }
+        ssize_t got = read(fd, buf + off, cap - off);
         if (got < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -450,9 +557,8 @@ int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
         off += (size_t)got;
     }
     close(fd);
-    if (off != n) return -1;
-    *out_hash = zag_hash64(buf, n);
-    if (out_size) *out_size = n;
+    *out_hash = zag_hash64(buf, off);
+    if (out_size) *out_size = off;
     return 0;
 }
 #else
@@ -516,6 +622,100 @@ int mkdir_p(const char *path) {
     }
     if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Processes and recursive removal                                      */
+/* ------------------------------------------------------------------ */
+
+#ifdef _WIN32
+#include <process.h>
+int run_program(char *const argv[], const char *stdout_path) {
+    if (stdout_path) {
+        /* _spawnvp cannot redirect; the one caller is the test harness */
+        StrBuf cmd;
+        Arena *tmp = arena_create();
+        sb_init(&cmd, tmp);
+        for (size_t i = 0; argv[i]; i++) sb_printf(&cmd, "%s\"%s\"", i ? " " : "", argv[i]);
+        sb_printf(&cmd, " > \"%s\"", stdout_path);
+        int rc = system(sb_cstr(&cmd));
+        arena_destroy(tmp);
+        return rc;
+    }
+    intptr_t rc = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
+    return rc < 0 ? -1 : (int)rc;
+}
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+int run_program(char *const argv[], const char *stdout_path) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (stdout_path) {
+            int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd < 0) _exit(126);
+            if (dup2(fd, STDOUT_FILENO) < 0) _exit(126);
+            close(fd);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return 1;
+}
+#endif
+
+int remove_tree(const char *path) {
+    if (!path || !path[0]) return 0;
+    if (!dir_exists(path)) {
+        if (remove(path) != 0 && errno != ENOENT) return -1;
+        return 0;
+    }
+#ifdef _WIN32
+    WIN32_FIND_DATAA fd;
+    char *pat = (char *)malloc(strlen(path) + 3);
+    if (!pat) return -1;
+    sprintf(pat, "%s/*", path);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    free(pat);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            char *child = (char *)malloc(strlen(path) + strlen(fd.cFileName) + 2);
+            if (!child) break;
+            sprintf(child, "%s/%s", path, fd.cFileName);
+            remove_tree(child);
+            free(child);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (!RemoveDirectoryA(path) && errno != ENOENT) return -1;
+    return 0;
+#else
+    DIR *d = opendir(path);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    int rc = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        size_t n = strlen(path) + strlen(de->d_name) + 2;
+        char *child = (char *)malloc(n);
+        if (!child) { rc = -1; break; }
+        snprintf(child, n, "%s/%s", path, de->d_name);
+        if (remove_tree(child) != 0) rc = -1;
+        free(child);
+    }
+    closedir(d);
+    if (rmdir(path) != 0 && errno != ENOENT) rc = -1;
+    return rc;
+#endif
 }
 
 /* ------------------------------------------------------------------ */

@@ -14,8 +14,11 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
+#include <process.h>
 #include <windows.h>
 #else
+#include <dirent.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #ifdef __APPLE__
@@ -143,6 +146,140 @@ static bool is_msvc_driver(const char *cc) {
     return !strcmp(base, "cl") || !strcmp(base, "cl.exe");
 }
 
+/* ------------------------------------------------------------------ */
+/* runtime object cache                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Compiling the runtime C sources on every link dominated small builds
+ * (about 180 of 217 ms for a hello-world program). The objects are emitted
+ * once into a content-addressed directory and reused. The key covers the
+ * runtime sources, the compiler driver, the target and the version, so a
+ * changed source or toolchain never reuses a stale object. */
+
+static char *rt_cache_root(Arena *a) {
+    const char *env = getenv("ZAG_RT_CACHE_DIR");
+    if (env && env[0]) return arena_strdup(a, env);
+    env = getenv("ZAG_CACHE_DIR");
+    if (env && env[0]) return path_join(a, env, "rt");
+#ifdef _WIN32
+    env = getenv("LOCALAPPDATA");
+    if (env && env[0]) return path_join(a, env, "zag/rt");
+    return NULL;
+#else
+    env = getenv("XDG_CACHE_HOME");
+    if (env && env[0]) return path_join(a, env, "zag/rt");
+    env = getenv("HOME");
+    if (env && env[0]) return path_join(a, env, ".cache/zag/rt");
+    return NULL;
+#endif
+}
+
+static bool rt_cache_disabled(void) {
+    const char *env = getenv("ZAG_NO_RT_CACHE");
+    return env && env[0] && env[0] != '0';
+}
+
+static uint64_t rt_cache_key(char **rt, size_t nrt, const char *cc) {
+    uint64_t h = zag_hash64("zag-rt", 6);
+    h = zag_hash_mix(h, zag_hash64(ZAG_VERSION_STRING, strlen(ZAG_VERSION_STRING)));
+    for (size_t i = 0; i < nrt; i++) {
+        uint64_t fh = 0;
+        size_t sz = 0;
+        if (hash_file_fast(rt[i], &fh, &sz) != 0) return 0;
+        const char *base = path_basename(rt[i]);
+        h = zag_hash_mix(h, zag_hash64(base, strlen(base)));
+        h = zag_hash_mix(h, fh);
+    }
+    h = zag_hash_mix(h, zag_hash64(cc, strlen(cc)));
+    return h;
+}
+
+/* Removes a directory and the regular files directly inside it. */
+static void remove_dir_contents(const char *dir) {
+#ifdef _WIN32
+    (void)dir;
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char path[4096];
+        snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) unlink(path);
+    }
+    closedir(d);
+    rmdir(dir);
+#endif
+}
+
+/* Compiles the runtime sources into `dir`. Returns false on any failure. */
+static bool rt_compile_objects(Arena *a, char **rt, size_t nrt, char **objs,
+                               const char *cc) {
+    bool msvc = is_msvc_driver(cc);
+    PtrList argv;
+    ptrlist_init(&argv, a);
+    for (size_t i = 0; i < nrt; i++) {
+        argv.count = 0;
+        ptrlist_push(&argv, (void *)cc);
+        ptrlist_push(&argv, (void *)(msvc ? "/nologo" : "-O2"));
+        if (!msvc) ptrlist_push(&argv, (void *)"-std=c11");
+        ptrlist_push(&argv, (void *)(msvc ? "/c" : "-c"));
+        ptrlist_push(&argv, rt[i]);
+        ptrlist_push(&argv, (void *)(msvc ? "/Fo:" : "-o"));
+        ptrlist_push(&argv, objs[i]);
+        ptrlist_push(&argv, NULL);
+        int rc = run_program((char *const *)argv.items, NULL);
+        if (rc != 0 || !file_exists(objs[i])) return false;
+    }
+    return true;
+}
+
+/* Returns the cached object paths for the runtime sources, or NULL when the
+ * cache cannot be used (the caller then compiles the C sources directly). */
+static char **rt_cached_objects(Arena *a, char **rt, size_t nrt, const char *cc,
+                                bool is_native) {
+    if (!is_native || rt_cache_disabled() || !cc) return NULL;
+    char *root = rt_cache_root(a);
+    if (!root) return NULL;
+    uint64_t key = rt_cache_key(rt, nrt, cc);
+    if (!key) return NULL;
+    char *dir = arena_sprintf(a, "%s/%016llx", root, (unsigned long long)key);
+    char *ready = arena_sprintf(a, "%s/ready", dir);
+
+    char **objs = (char **)arena_alloc(a, nrt * sizeof(char *));
+    for (size_t i = 0; i < nrt; i++)
+        objs[i] = arena_sprintf(a, "%s/%zu.o", dir, i);
+    if (file_exists(ready)) return objs;
+
+    if (mkdir_p(root) != 0 && !dir_exists(root)) return NULL;
+
+    char *tmp = arena_sprintf(a, "%s.tmp-%ld", dir, (long)getpid());
+    remove_dir_contents(tmp);
+    if (mkdir_p(tmp) != 0) return NULL;
+
+    char **tmpobjs = (char **)arena_alloc(a, nrt * sizeof(char *));
+    for (size_t i = 0; i < nrt; i++)
+        tmpobjs[i] = arena_sprintf(a, "%s/%zu.o", tmp, i);
+    if (!rt_compile_objects(a, rt, nrt, tmpobjs, cc)) {
+        remove_dir_contents(tmp);
+        return NULL;
+    }
+    if (write_entire_file(arena_sprintf(a, "%s/ready", tmp), "1", 1) != 0) {
+        remove_dir_contents(tmp);
+        return NULL;
+    }
+    if (rename(tmp, dir) != 0) {
+        /* another process published the same key first */
+        remove_dir_contents(tmp);
+        if (!file_exists(ready)) return NULL;
+    }
+    for (size_t i = 0; i < nrt; i++)
+        if (!file_exists(objs[i])) return NULL;
+    return objs;
+}
+
 static const char *find_host_cc(void) {
     const char *envcc = getenv("ZAG_CC");
     if (envcc && envcc[0]) return envcc;
@@ -190,32 +327,49 @@ int linker_link(Arena *arena, Diag *diag, const LinkOptions *opts) {
         return -1;
     }
 
-    StrBuf cmd; sb_init(&cmd, arena);
-    if (is_msvc_driver(cc)) {
-        sb_printf(&cmd, "%s /nologo /O2 /std:c11", cc);
-        sb_printf(&cmd, " \"%s\"", opts->obj_path);
-        for (size_t i = 0; i < nrt; i++)
-            sb_printf(&cmd, " \"%s\"", rt[i]);
-        sb_printf(&cmd, " /Fe:\"%s\"", opts->out_exe);
+    /* Reuse prebuilt runtime objects when possible; otherwise pass the C
+     * sources to the driver, which compiles and links them in one step. */
+    char **rtobjs = rt_cached_objects(arena, rt, nrt, cc, opts->is_native);
+
+    PtrList argv;
+    ptrlist_init(&argv, arena);
+    ptrlist_push(&argv, (void *)cc);
+    bool msvc = is_msvc_driver(cc);
+    if (msvc) {
+        ptrlist_push(&argv, (void *)"/nologo");
+        ptrlist_push(&argv, (void *)"/O2");
     } else {
-        sb_printf(&cmd, "%s -O2 -std=c11 ", cc);
-        if (!opts->is_native)
-            sb_printf(&cmd, "-target %s ", opts->triple);
-        sb_printf(&cmd, "\"%s\"", opts->obj_path);
-        for (size_t i = 0; i < nrt; i++)
-            sb_printf(&cmd, " \"%s\"", rt[i]);
-        sb_printf(&cmd, " -o \"%s\"", opts->out_exe);
+        ptrlist_push(&argv, (void *)"-O2");
+        ptrlist_push(&argv, (void *)"-std=c11");
+        if (!opts->is_native) {
+            ptrlist_push(&argv, (void *)"-target");
+            ptrlist_push(&argv, (void *)opts->triple);
+        }
+    }
+    ptrlist_push(&argv, (void *)opts->obj_path);
+    for (size_t i = 0; i < nrt; i++)
+        ptrlist_push(&argv, rtobjs ? (void *)rtobjs[i] : (void *)rt[i]);
+    if (msvc) {
+        char *fe = arena_sprintf(arena, "/Fe:%s", opts->out_exe);
+        ptrlist_push(&argv, fe);
+    } else {
+        ptrlist_push(&argv, (void *)"-o");
+        ptrlist_push(&argv, (void *)opts->out_exe);
 #if !defined(__APPLE__) && !defined(_WIN32)
-        sb_printf(&cmd, " -lm");
+        ptrlist_push(&argv, (void *)"-lm");
 #endif
     }
+    ptrlist_push(&argv, NULL);
 
-    int rc = system(sb_cstr(&cmd));
+    int rc = run_program((char *const *)argv.items, NULL);
     if (rc == -1) {
-        diag_error(diag, loc_make(NULL, 0, 0), "failed to invoke the linker: %s", sb_cstr(&cmd));
+        diag_error(diag, loc_make(NULL, 0, 0), "failed to invoke the linker '%s'", cc);
         return -1;
     }
     if (rc != 0) {
+        StrBuf cmd; sb_init(&cmd, arena);
+        for (size_t i = 0; argv.items[i]; i++)
+            sb_printf(&cmd, "%s%s", i ? " " : "", (const char *)argv.items[i]);
         diag_error(diag, loc_make(NULL, 0, 0),
                    "linking failed (exit status %d)\n  command: %s", rc, sb_cstr(&cmd));
         return rc;

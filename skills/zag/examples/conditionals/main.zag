@@ -1,0 +1,21 @@
+fn classify(n: i32) -> i32 {
+    if n > 100 {
+        return 2;
+    } else if n > 10 {
+        return 1;
+    } else {
+        return 0;
+    }
+}
+
+fn main() -> i32 {
+    print(classify(500));
+    print(classify(50));
+    print(classify(5));
+
+    let ready: bool = true;
+    if ready && !(1 > 2) {
+        print("ready");
+    }
+    return 0;
+}

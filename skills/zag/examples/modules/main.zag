@@ -1,0 +1,9 @@
+import util;
+
+fn main() -> i32 {
+    print(util.sum_to(10));
+    print(util.twice("ab"));
+    let p = util.Point { x: 2, y: 3 };
+    print(util.manhattan(p));
+    return 0;
+}

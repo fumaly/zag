@@ -1,0 +1,28 @@
+struct Point {
+    x: i32,
+    y: i32
+}
+
+fn sum_to(n: i32) -> i32 {
+    mut total: i32 = 0;
+    for i in 1..n + 1 {
+        total += i;
+    }
+    return total;
+}
+
+fn twice(s: str) -> str {
+    return s + s;
+}
+
+fn manhattan(p: Point) -> i32 {
+    mut x: i32 = p.x;
+    mut y: i32 = p.y;
+    if x < 0 {
+        x = -x;
+    }
+    if y < 0 {
+        y = -y;
+    }
+    return x + y;
+}

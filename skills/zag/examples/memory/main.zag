@@ -1,0 +1,17 @@
+fn main() -> i32 {
+    let buffer = alloc(u8, 8);
+    defer free(buffer);
+
+    unsafe {
+        buffer[0] = 65;
+        buffer[1] = 66;
+        print(*buffer);
+    }
+
+    mut text: str = "a";
+    text = text + "b";
+    text = text + "c";
+    print(text);
+    free(text);
+    return 0;
+}
