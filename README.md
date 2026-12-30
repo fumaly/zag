@@ -167,7 +167,8 @@ warm check.
 standard) that teaches coding agents to write, compile, debug and test Zag
 programs. Point your agent at `skills/zag/SKILL.md`; it loads the language and
 standard-library references only when needed. `skills/zag/validate.py` checks
-the skill's metadata and compiles every example in it with the real compiler.
+the skill's metadata and compiles every example in it with the real compiler. What was validated, and
+what was not, is recorded in [skills/zag/README.md](skills/zag/README.md).
 
 ## Contributing
 
