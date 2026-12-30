@@ -52,17 +52,46 @@ static void toklist_push(TokList *out, Arena *arena, Token t) {
     out->toks[out->count++] = t;
 }
 
-/* keywords table */
-static const struct { const char *word; TokKind kind; } KEYWORDS[] = {
-    {"fn", TOK_KW_FN}, {"let", TOK_KW_LET}, {"mut", TOK_KW_MUT},
-    {"struct", TOK_KW_STRUCT}, {"return", TOK_KW_RETURN},
-    {"if", TOK_KW_IF}, {"else", TOK_KW_ELSE}, {"while", TOK_KW_WHILE},
-    {"for", TOK_KW_FOR}, {"in", TOK_KW_IN},
-    {"break", TOK_KW_BREAK}, {"continue", TOK_KW_CONTINUE},
-    {"defer", TOK_KW_DEFER}, {"unsafe", TOK_KW_UNSAFE},
-    {"import", TOK_KW_IMPORT}, {"as", TOK_KW_AS}, {"extern", TOK_KW_EXTERN},
-    {"true", TOK_KW_TRUE}, {"false", TOK_KW_FALSE},
-};
+/* Keywords are matched by length first: a linear scan over the table ran
+ * 19 string comparisons for every identifier in the input. */
+static TokKind keyword_kind(const char *s, size_t n) {
+    switch (n) {
+    case 2:
+        if (!memcmp(s, "fn", 2)) return TOK_KW_FN;
+        if (!memcmp(s, "if", 2)) return TOK_KW_IF;
+        if (!memcmp(s, "in", 2)) return TOK_KW_IN;
+        if (!memcmp(s, "as", 2)) return TOK_KW_AS;
+        break;
+    case 3:
+        if (!memcmp(s, "let", 3)) return TOK_KW_LET;
+        if (!memcmp(s, "mut", 3)) return TOK_KW_MUT;
+        if (!memcmp(s, "for", 3)) return TOK_KW_FOR;
+        break;
+    case 4:
+        if (!memcmp(s, "else", 4)) return TOK_KW_ELSE;
+        if (!memcmp(s, "true", 4)) return TOK_KW_TRUE;
+        break;
+    case 5:
+        if (!memcmp(s, "while", 5)) return TOK_KW_WHILE;
+        if (!memcmp(s, "break", 5)) return TOK_KW_BREAK;
+        if (!memcmp(s, "defer", 5)) return TOK_KW_DEFER;
+        if (!memcmp(s, "false", 5)) return TOK_KW_FALSE;
+        break;
+    case 6:
+        if (!memcmp(s, "struct", 6)) return TOK_KW_STRUCT;
+        if (!memcmp(s, "return", 6)) return TOK_KW_RETURN;
+        if (!memcmp(s, "unsafe", 6)) return TOK_KW_UNSAFE;
+        if (!memcmp(s, "import", 6)) return TOK_KW_IMPORT;
+        if (!memcmp(s, "extern", 6)) return TOK_KW_EXTERN;
+        break;
+    case 8:
+        if (!memcmp(s, "continue", 8)) return TOK_KW_CONTINUE;
+        break;
+    default:
+        break;
+    }
+    return TOK_IDENT;
+}
 
 static bool is_ident_start(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -288,24 +317,17 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
 
         if (is_ident_start(c)) {
             size_t bidx = lx->pos;
-            while (is_ident_char(peek(lx))) advance(lx);
+            while (lx->pos < lx->len && is_ident_char(lx->src[lx->pos])) lx->pos++;
             const char *begin = &lx->src[bidx];
             size_t nlen = lx->pos - bidx;
+            lx->col += (int)nlen;
 
             Token t;
             memset(&t, 0, sizeof t);
             t.loc = start;
             t.text = begin;
             t.text_len = nlen;
-
-            TokKind kkind = TOK_IDENT;
-            for (size_t i = 0; i < sizeof(KEYWORDS) / sizeof(KEYWORDS[0]); i++) {
-                if (strlen(KEYWORDS[i].word) == nlen && memcmp(KEYWORDS[i].word, begin, nlen) == 0) {
-                    kkind = KEYWORDS[i].kind;
-                    break;
-                }
-            }
-            t.kind = kkind;
+            t.kind = keyword_kind(begin, nlen);
             toklist_push(out, arena, t);
             continue;
         }

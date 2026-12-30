@@ -1,0 +1,22 @@
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn fib(n: i32) -> i32 {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn bump(mut n: i32) -> i32 {
+    n += 1;
+    return n;
+}
+
+fn main() -> i32 {
+    print(add(2, 3));
+    print(fib(10));
+    print(bump(41));
+    return 0;
+}

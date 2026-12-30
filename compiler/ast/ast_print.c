@@ -1,6 +1,6 @@
 /* ast_print.c - canonical Zag source formatting from the AST.
  *
- * Formatting rules (v0.0.2):
+ * Formatting rules:
  *  - 4-space indentation, K&R braces;
  *  - one statement per line, single blank line between declarations;
  *  - operators are always space-separated;

@@ -1,0 +1,7 @@
+struct Helper {
+    tag: i32
+}
+
+fn tag_of(h: Helper) -> i32 {
+    return h.tag;
+}

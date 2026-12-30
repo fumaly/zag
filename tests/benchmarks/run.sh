@@ -17,7 +17,7 @@ median_of_5() {
     printf '%s\n' "${times[@]}" | sort -n | sed -n '3p'
 }
 
-echo "Zag v0.0.2 benchmarks (median of 5, ms) -O$OPT"
+echo "Zag benchmarks (median of 5, ms) -O$OPT"
 printf "%-12s %10s %10s\n" "workload" "C" "Zag"
 for name in int_arith float_arith fib calls arrays strings alloc; do
     $GCC -O$OPT -o $name.cbin $name.c -lm || { printf "%-12s (C build failed)\n" $name; continue; }

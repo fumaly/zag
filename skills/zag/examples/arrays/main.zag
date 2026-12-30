@@ -1,0 +1,19 @@
+fn main() -> i32 {
+    let numbers: [i32; 5] = [10, 20, 30, 40, 50];
+    let zeros: [i32; 3] = [0; 3];
+    mut grid: [[i32; 2]; 2] = [[1, 2], [3, 4]];
+
+    print(len(numbers));
+    print(numbers[0]);
+    print(zeros[2]);
+
+    grid[1][0] = 9;
+    print(grid[1][0]);
+
+    mut sum: i32 = 0;
+    for i in 0..5 {
+        sum += numbers[i];
+    }
+    print(sum);
+    return 0;
+}

@@ -4,6 +4,91 @@ All notable changes to the Zag language and compiler are documented here.
 Zag uses a sequential three-component version scheme (v0.0.1, v0.0.2, ...);
 the final component increments every release and the scheme never jumps.
 
+## v0.0.3 — 2026-12-30
+
+Performance and clean-up release. The compiler stays C11 and keeps the LLVM C
+API backend; source compatibility with v0.0.2 is preserved and all v0.0.1 and
+v0.0.2 tests still pass.
+
+### Compiler performance
+
+- Cold `zag check` on large projects: 13-21 % faster (3.6 M lines: 4.44 s →
+  3.69 s; 1 M lines: 1.12 s → 0.93 s) and 10-11 % lower peak memory
+  (1.78 GB → 1.60 GB).
+- Deep-chain body edit: 131 ms → 92 ms, because loading a cached interface no
+  longer re-encodes and re-hashes it; the interface-bytes hash recorded in the
+  entry is compared directly.
+- Lexer: keywords are matched by length and bytes instead of a linear scan of
+  a keyword table.
+- Semantic analysis: symbol insertion into module and local tables uses a
+  single hash lookup (`strmap_get_or_insert`), and qualified names are built
+  with `arena_concat3` instead of `vsnprintf` into an arena.
+- Cache: interface encoding writes bytes directly into the buffer instead of
+  copying through `sb_putn`; encoding scratch is released per module instead of
+  being retained for the whole cold check.
+- Source hashing reads to EOF instead of `stat`-ing first (one fewer syscall
+  per file) and reuses one thread-local buffer per worker.
+
+### Build performance
+
+- `LLVMPassBuilderOptionsSetVerifyEach` is now opt-in (`ZAG_VERIFY_IR=1`). It
+  cost 19x the pass time itself on a 30k-line project and verified nothing that
+  the single post-lowering `LLVMVerifyModule` does not already catch.
+- Runtime C sources are compiled once and cached in a content-addressed
+  directory (`$XDG_CACHE_HOME/zag/rt`), keyed by runtime sources, C driver and
+  compiler version. `zag build` of hello world: 217 ms → 45 ms.
+- The linker driver runs from an argument vector instead of a shell string.
+- Runtime string concatenation lost its out-parameter: `zag_str_concat` returns
+  `{ptr, len}`, so the append loop no longer keeps a spill slot.
+- Runtime helpers carry `nounwind`, `nocapture` and `noreturn` attributes.
+- Runtime string append 4 ms → 3 ms (100k appends); all other runtime
+  benchmarks unchanged.
+
+### Repository
+
+- Documentation consolidated into `docs/getting-started.md`, `docs/cli.md`,
+  `docs/standard-library.md`, `docs/benchmarks.md`, `docs/language/` and
+  `docs/compiler/`. Ten overlapping files removed; the remaining pages are
+  checked against the implementation.
+- README rewritten: what Zag is and is not, honest capability list, verified
+  performance numbers, platform status.
+- `tests/benchmarks/scale.py` reports minimum-of-3, adds a body-edit column,
+  and documents its methodology.
+
+### Fixed
+
+- A function whose `if`/`else if`/`else` chain returns on every branch produced
+  invalid LLVM IR (`ret void` in a non-void function) and failed verification
+  with `the program is malformed`. Unreachable blocks now lower to
+  `unreachable`. Regression test: `tests/integration/else_if_return.zag`.
+- `zag build -o /abs/path/app` used to prepend the output directory and fail in
+  the linker with `.//abs/path/app`. A `-o` value containing a directory is now
+  used as written, and missing parent directories are created.
+- `len` accepts fixed-size arrays as well as `str`, yielding the element count
+  at compile time. Regression test: `tests/integration/len_array.zag`.
+- `zag test` on Windows ran every test through `cmd /c` with a redirect; `cmd`
+  strips the first and last quote of a line that starts with one, so it tried
+  to run `prog" > "out` and every test failed with `The filename, directory
+  name, or volume label syntax is incorrect`. The redirect command is wrapped
+  in one more pair of quotes so the inner quoting survives.
+- Runtime-cache scratch directories (`<key>.tmp-<pid>`) were never deleted on
+  Windows, where the cleanup was a no-op. Cleanup now deletes the known object
+  names and works the same on every platform.
+
+### AI agent skill
+
+- Added `skills/zag/`: an Agent Skill with `SKILL.md` and reference files for
+  the language, standard library, compiler usage, diagnostics and worked
+  examples.
+- `skills/zag/validate.py` checks the frontmatter, the referenced files, and
+  compiles and runs every example in the skill against the built compiler.
+
+### Unchanged
+
+- Language surface, diagnostics format, cache format and CLI flags are
+  compatible with v0.0.2. The cache tag changes (it includes the version), so
+  caches written by v0.0.2 are misses, not stale hits.
+
 ## v0.0.2 — 2026-12-29
 
 Performance and safety release. The compiler stays C11 and keeps the LLVM C

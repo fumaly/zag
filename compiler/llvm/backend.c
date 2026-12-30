@@ -38,6 +38,7 @@ typedef struct {
     int str_global_seq;
     /* current function state */
     LLVMValueRef cur_fn;
+    bool cur_ret_void;            /* current function returns void */
     LLVMValueRef *slot_by_id;     /* ZLocal id -> alloca */
     size_t slots_cap;
     LLVMBasicBlockRef *bb_by_id;  /* ZBlock id -> LLVM basic block */
@@ -174,64 +175,91 @@ static LLVMValueRef call_rt(Bk *bk, RtFn r, LLVMValueRef *args, unsigned n) {
     return LLVMBuildCall2(bk->b, r.fnty, r.fn, args, n, "");
 }
 
+/* Attribute kinds are looked up by name so a declaration the installed LLVM
+ * does not know is skipped instead of failing the build. */
+static void attr_enum(Bk *bk, LLVMValueRef fn, LLVMAttributeIndex idx,
+                      const char *name) {
+    unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
+    if (!kind) return;
+    LLVMAddAttributeAtIndex(fn, idx, LLVMCreateEnumAttribute(bk->ctx, kind, 0));
+}
+
+/* Describes a runtime helper to LLVM: `nocap` lists 1-based parameters that
+ * the callee does not capture. Without this the backend must keep an out
+ * parameter in memory, which puts an alloca in every string-append loop. */
+static RtFn rt_shape(Bk *bk, RtFn r, const unsigned char *nocap, bool noreturn) {
+    attr_enum(bk, r.fn, LLVMAttributeFunctionIndex, "nounwind");
+    if (noreturn) attr_enum(bk, r.fn, LLVMAttributeFunctionIndex, "noreturn");
+    if (nocap)
+        for (size_t i = 0; nocap[i]; i++) attr_enum(bk, r.fn, nocap[i], "nocapture");
+    return r;
+}
+
 /* void zag_print_str(const char*, long long) */
 static RtFn rt_print_str(Bk *bk) {
     Type **pt = (Type **)arena_alloc(bk->arena, 2 * sizeof(Type *));
     pt[0] = ty_ptr(bk->arena, ty_u8(), false);
     pt[1] = ty_i64();
-    return rt_fn(bk, "zag_print_str", pt, 2, ty_void());
+    return rt_shape(bk, rt_fn(bk, "zag_print_str", pt, 2, ty_void()), NULL, false);
 }
 
 static RtFn rt_print_int(Bk *bk, bool unsign) {
     Type **pt = (Type **)arena_alloc(bk->arena, 1 * sizeof(Type *));
     pt[0] = ty_i64();
-    return rt_fn(bk, unsign ? "zag_print_u64" : "zag_print_i64", pt, 1, ty_void());
+    return rt_shape(bk, rt_fn(bk, unsign ? "zag_print_u64" : "zag_print_i64", pt, 1, ty_void()),
+                    NULL, false);
 }
 
 static RtFn rt_print_f64(Bk *bk) {
     Type **pt = (Type **)arena_alloc(bk->arena, 1 * sizeof(Type *));
     pt[0] = ty_f64();
-    return rt_fn(bk, "zag_print_f64", pt, 1, ty_void());
+    return rt_shape(bk, rt_fn(bk, "zag_print_f64", pt, 1, ty_void()), NULL, false);
 }
 
 static RtFn rt_print_bool(Bk *bk) {
     Type **pt = (Type **)arena_alloc(bk->arena, 1 * sizeof(Type *));
     pt[0] = ty_bool();
-    return rt_fn(bk, "zag_print_bool", pt, 1, ty_void());
+    return rt_shape(bk, rt_fn(bk, "zag_print_bool", pt, 1, ty_void()), NULL, false);
 }
 
 static RtFn rt_alloc(Bk *bk) {
     Type **pt = (Type **)arena_alloc(bk->arena, 2 * sizeof(Type *));
     pt[0] = ty_i64();
     pt[1] = ty_i64();
-    return rt_fn(bk, "zag_alloc", pt, 2, ty_ptr(bk->arena, ty_u8(), false));
+    return rt_shape(bk, rt_fn(bk, "zag_alloc", pt, 2, ty_ptr(bk->arena, ty_u8(), false)),
+                    NULL, false);
 }
 
 static RtFn rt_free(Bk *bk) {
     Type **pt = (Type **)arena_alloc(bk->arena, 1 * sizeof(Type *));
     pt[0] = ty_ptr(bk->arena, ty_u8(), true);
-    return rt_fn(bk, "zag_free", pt, 1, ty_void());
+    static const unsigned char free_nocap[] = {1, 0};
+    return rt_shape(bk, rt_fn(bk, "zag_free", pt, 1, ty_void()), free_nocap, false);
 }
 
+/* The runtime returns only the buffer; the result length is the sum of the
+ * operand lengths, so the caller never needs an out-parameter stack slot. */
 static RtFn rt_str_concat(Bk *bk) {
+    Type **pt = (Type **)arena_alloc(bk->arena, 4 * sizeof(Type *));
+    pt[0] = ty_ptr(bk->arena, ty_u8(), false);
+    pt[1] = ty_i64();
+    pt[2] = ty_ptr(bk->arena, ty_u8(), false);
+    pt[3] = ty_i64();
+    static const unsigned char concat_nocap[] = {1, 3, 0};
+    return rt_shape(bk, rt_fn(bk, "zag_str_concat", pt, 4, ty_ptr(bk->arena, ty_u8(), true)),
+                    concat_nocap, false);
+}
+
+static RtFn rt_str_concat_owned(Bk *bk) {
     Type **pt = (Type **)arena_alloc(bk->arena, 5 * sizeof(Type *));
     pt[0] = ty_ptr(bk->arena, ty_u8(), false);
     pt[1] = ty_i64();
     pt[2] = ty_ptr(bk->arena, ty_u8(), false);
     pt[3] = ty_i64();
-    pt[4] = ty_ptr(bk->arena, ty_i64(), false);   /* out length */
-    return rt_fn(bk, "zag_str_concat", pt, 5, ty_ptr(bk->arena, ty_u8(), true));
-}
-
-static RtFn rt_str_concat_owned(Bk *bk) {
-    Type **pt = (Type **)arena_alloc(bk->arena, 6 * sizeof(Type *));
-    pt[0] = ty_ptr(bk->arena, ty_u8(), false);
-    pt[1] = ty_i64();
-    pt[2] = ty_ptr(bk->arena, ty_u8(), false);
-    pt[3] = ty_i64();
-    pt[4] = ty_ptr(bk->arena, ty_i64(), false);
-    pt[5] = ty_bool();
-    return rt_fn(bk, "zag_str_concat_owned", pt, 6, ty_ptr(bk->arena, ty_u8(), true));
+    pt[4] = ty_bool();
+    static const unsigned char concat_nocap[] = {1, 3, 0};
+    return rt_shape(bk, rt_fn(bk, "zag_str_concat_owned", pt, 5, ty_ptr(bk->arena, ty_u8(), true)),
+                    concat_nocap, false);
 }
 
 static RtFn rt_str_eq(Bk *bk) {
@@ -240,7 +268,8 @@ static RtFn rt_str_eq(Bk *bk) {
     pt[1] = ty_i64();
     pt[2] = ty_ptr(bk->arena, ty_u8(), false);
     pt[3] = ty_i64();
-    return rt_fn(bk, "zag_str_eq", pt, 4, ty_bool());
+    static const unsigned char eq_nocap[] = {1, 3, 0};
+    return rt_shape(bk, rt_fn(bk, "zag_str_eq", pt, 4, ty_bool()), eq_nocap, false);
 }
 
 static RtFn rt_bounds_fail(Bk *bk) {
@@ -249,7 +278,7 @@ static RtFn rt_bounds_fail(Bk *bk) {
     pt[1] = ty_i64();                             /* line */
     pt[2] = ty_i64();                             /* length */
     pt[3] = ty_i64();                             /* index */
-    return rt_fn(bk, "zag_bounds_fail", pt, 4, ty_void());
+    return rt_shape(bk, rt_fn(bk, "zag_bounds_fail", pt, 4, ty_void()), NULL, true);
 }
 
 static RtFn rt_slice_fail(Bk *bk) {
@@ -258,7 +287,7 @@ static RtFn rt_slice_fail(Bk *bk) {
     pt[1] = ty_i64();                             /* line */
     pt[2] = ty_i64();                             /* lo */
     pt[3] = ty_i64();                             /* hi */
-    return rt_fn(bk, "zag_slice_fail", pt, 4, ty_void());
+    return rt_shape(bk, rt_fn(bk, "zag_slice_fail", pt, 4, ty_void()), NULL, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -383,25 +412,25 @@ static LLVMValueRef lower_binop(Bk *bk, ZInstr *i) {
     if (type_is_str(ty) && op == BIN_ADD) {
         bool reuse = i->append_owned && i->owned_local && i->owned_local->lowered_owned;
         RtFn fn = reuse ? rt_str_concat_owned(bk) : rt_str_concat(bk);
-        LLVMValueRef outlen_alloca = LLVMBuildAlloca(bk->b, ity64(bk), "concatlen");
-        LLVMValueRef args[6];
+        LLVMValueRef llen = str_len(bk, l);
+        LLVMValueRef rlen = str_len(bk, r);
+        LLVMValueRef args[5];
         args[0] = str_ptr(bk, l);
-        args[1] = str_len(bk, l);
+        args[1] = llen;
         args[2] = str_ptr(bk, r);
-        args[3] = str_len(bk, r);
-        args[4] = outlen_alloca;
-        unsigned nargs = 5;
+        args[3] = rlen;
+        unsigned nargs = 4;
         if (reuse) {
             LLVMValueRef bit = LLVMBuildLoad2(bk->b, LLVMInt1TypeInContext(bk->ctx),
                                              (LLVMValueRef)i->owned_local->lowered_owned, "own");
-            args[5] = i1_to_bool(bk, bit);
-            nargs = 6;
+            args[4] = i1_to_bool(bk, bit);
+            nargs = 5;
         }
         LLVMValueRef p = LLVMBuildCall2(bk->b, fn.fnty, fn.fn, args, nargs, "concat");
         if (reuse)
             LLVMBuildStore(bk->b, LLVMConstInt(LLVMInt1TypeInContext(bk->ctx), 1, 0),
                            (LLVMValueRef)i->owned_local->lowered_owned);
-        LLVMValueRef len = LLVMBuildLoad2(bk->b, ity64(bk), outlen_alloca, "concat.len");
+        LLVMValueRef len = LLVMBuildAdd(bk->b, llen, rlen, "concat.len");
         return str_make(bk, p, len);
     }
 
@@ -413,7 +442,7 @@ static LLVMValueRef lower_binop(Bk *bk, ZInstr *i) {
         case BIN_DIV: return LLVMBuildFDiv(bk->b, l, r, "div");
         default: break;
         }
-        bk_diag(bk, "float operator %s is not supported in v0.0.2", binop_name(op));
+        bk_diag(bk, "float operator %s is not supported", binop_name(op));
         return l;
     }
 
@@ -873,7 +902,11 @@ static void lower_instr(Bk *bk, ZInstr *i) {
         break;
     case ZI_RET:
         if (i->a && vof(i->a)) LLVMBuildRet(bk->b, vof(i->a));
-        else LLVMBuildRetVoid(bk->b);
+        else if (bk->cur_ret_void) LLVMBuildRetVoid(bk->b);
+        /* A value-less return in a non-void function is the implicit exit of an
+         * unreachable block (every reachable path returns, which semantic
+         * analysis has already checked). `ret void` there would be invalid IR. */
+        else LLVMBuildUnreachable(bk->b);
         break;
     case ZI_UNREACHABLE:
         LLVMBuildUnreachable(bk->b);
@@ -902,6 +935,7 @@ static void lower_func(Bk *bk, ZFunc *f) {
         fn = (LLVMValueRef)f->lowered_fn;
     }
     bk->cur_fn = fn;
+    bk->cur_ret_void = (f->ret == NULL || f->ret->kind == TY_VOID);
 
     /* all blocks up front; entry first */
     size_t nblocks = f->blocks.count;

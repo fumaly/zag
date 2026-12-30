@@ -50,10 +50,10 @@ ctest --test-dir build --output-on-failure     # unit + integration tests
 - Every user-visible feature needs: semantic checks, diagnostics with
   locations + hints, ZIR lowering, backend lowering, and tests (positive AND
   negative cases).
-- New language features change `docs/LANGUAGE_SPEC.md` in the same commit;
-  docs must match implementation exactly.
+- New language features update the matching page under `docs/language/` in the
+  same commit; docs must match the implementation exactly.
 - Diagnostics format: `file:line:col: error: message` plus an optional
-  `  hint:` line. Deterministic order, no colors in v0.0.2.
+  `  hint:` line. Deterministic order, no colors.
 
 ## Testing expectations
 
@@ -64,8 +64,8 @@ ctest --test-dir build --output-on-failure     # unit + integration tests
   the expected exit status is non-zero.
 - Compiler-internal behavior gets a unit test in `tests/unit/`.
 - Performance-sensitive changes should re-run `tests/benchmarks/run.sh` and
-  update `docs/BENCHMARKS.md` honestly (regressions are recorded, not
-  hidden).
+  `tests/benchmarks/scale.py` and update `docs/benchmarks.md` honestly
+  (regressions are recorded, not hidden).
 
 ## Style
 
@@ -82,3 +82,5 @@ ctest --test-dir build --output-on-failure     # unit + integration tests
 - Conventional, imperative subject lines ("Add repeat array literals").
 - Reference the issue when one exists.
 - Don't claim anything works that you haven't run — including "tests pass".
+- If you change the language, update `skills/zag/references/` too: its
+  examples are compiled by `skills/zag/validate.py`.

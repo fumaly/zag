@@ -237,6 +237,14 @@ static ZVal *gen_call(ZGen *g, Expr *e) {
     }
 
     if (e->builtin == BI_LEN) {
+        ZVal *av0 = (argvals.count >= 1) ? (ZVal *)argvals.items[0] : NULL;
+        if (av0 && av0->ty && type_is_array(av0->ty)) {
+            /* fixed arrays know their length at compile time */
+            ZVal *c = emit_v(g, ZI_CONST, ty_usize(), e->loc);
+            c->def->lit.kind = ZLIT_INT;
+            c->def->lit.ival = av0->ty->arr_len;
+            return c;
+        }
         ZVal *v = emit_v(g, ZI_STRLEN, ty_usize(), e->loc);
         v->def->a = (argvals.count >= 1) ? (ZVal *)argvals.items[0] : NULL;
         return v;
