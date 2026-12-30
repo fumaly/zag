@@ -17,7 +17,6 @@
 #include <process.h>
 #include <windows.h>
 #else
-#include <dirent.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -194,22 +193,15 @@ static uint64_t rt_cache_key(char **rt, size_t nrt, const char *cc) {
     return h;
 }
 
-/* Removes a directory and the regular files directly inside it. */
-static void remove_dir_contents(const char *dir) {
+/* Removes the objects written into `dir`, its ready marker, and the directory.
+ * Deleting the known names keeps this identical on every platform; iterating a
+ * directory needed Windows-only code that silently did nothing. */
+static void drop_rt_dir(Arena *a, const char *dir, size_t nrt) {
+    for (size_t i = 0; i < nrt; i++) remove(arena_sprintf(a, "%s/%zu.o", dir, i));
+    remove(arena_sprintf(a, "%s/ready", dir));
 #ifdef _WIN32
-    (void)dir;
+    _rmdir(dir);
 #else
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        char path[4096];
-        snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) unlink(path);
-    }
-    closedir(d);
     rmdir(dir);
 #endif
 }
@@ -256,23 +248,23 @@ static char **rt_cached_objects(Arena *a, char **rt, size_t nrt, const char *cc,
     if (mkdir_p(root) != 0 && !dir_exists(root)) return NULL;
 
     char *tmp = arena_sprintf(a, "%s.tmp-%ld", dir, (long)getpid());
-    remove_dir_contents(tmp);
+    drop_rt_dir(a, tmp, nrt);
     if (mkdir_p(tmp) != 0) return NULL;
 
     char **tmpobjs = (char **)arena_alloc(a, nrt * sizeof(char *));
     for (size_t i = 0; i < nrt; i++)
         tmpobjs[i] = arena_sprintf(a, "%s/%zu.o", tmp, i);
     if (!rt_compile_objects(a, rt, nrt, tmpobjs, cc)) {
-        remove_dir_contents(tmp);
+        drop_rt_dir(a, tmp, nrt);
         return NULL;
     }
     if (write_entire_file(arena_sprintf(a, "%s/ready", tmp), "1", 1) != 0) {
-        remove_dir_contents(tmp);
+        drop_rt_dir(a, tmp, nrt);
         return NULL;
     }
     if (rename(tmp, dir) != 0) {
         /* another process published the same key first */
-        remove_dir_contents(tmp);
+        drop_rt_dir(a, tmp, nrt);
         if (!file_exists(ready)) return NULL;
     }
     for (size_t i = 0; i < nrt; i++)

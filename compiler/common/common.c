@@ -632,12 +632,17 @@ int mkdir_p(const char *path) {
 #include <process.h>
 int run_program(char *const argv[], const char *stdout_path) {
     if (stdout_path) {
-        /* _spawnvp cannot redirect; the one caller is the test harness */
+        /* _spawnvp cannot redirect, so this goes through cmd. cmd /c strips
+         * the first and last quote of a line that begins with a quote, which
+         * would mangle `"prog" > "out"` into `prog" > "out`. Wrapping the whole
+         * line in one more pair keeps the inner quotes paired after that
+         * stripping: ""prog" > "out"" becomes "prog" > "out". */
         StrBuf cmd;
         Arena *tmp = arena_create();
         sb_init(&cmd, tmp);
+        sb_printf(&cmd, "\"");
         for (size_t i = 0; argv[i]; i++) sb_printf(&cmd, "%s\"%s\"", i ? " " : "", argv[i]);
-        sb_printf(&cmd, " > \"%s\"", stdout_path);
+        sb_printf(&cmd, " > \"%s\"\"", stdout_path);
         int rc = system(sb_cstr(&cmd));
         arena_destroy(tmp);
         return rc;

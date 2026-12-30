@@ -66,6 +66,14 @@ v0.0.2 tests still pass.
   used as written, and missing parent directories are created.
 - `len` accepts fixed-size arrays as well as `str`, yielding the element count
   at compile time. Regression test: `tests/integration/len_array.zag`.
+- `zag test` on Windows ran every test through `cmd /c` with a redirect; `cmd`
+  strips the first and last quote of a line that starts with one, so it tried
+  to run `prog" > "out` and every test failed with `The filename, directory
+  name, or volume label syntax is incorrect`. The redirect command is wrapped
+  in one more pair of quotes so the inner quoting survives.
+- Runtime-cache scratch directories (`<key>.tmp-<pid>`) were never deleted on
+  Windows, where the cleanup was a no-op. Cleanup now deletes the known object
+  names and works the same on every platform.
 
 ### AI agent skill
 
