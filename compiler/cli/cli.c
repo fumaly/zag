@@ -37,6 +37,8 @@
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 
+#include "llvm/llvm_dyn.h"
+
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -233,16 +235,22 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
         diag_error_file(diag, file, 0, 0, "cannot read source file '%s'", file);
         return EXIT_FAIL;
     }
+    double t_lex0 = zag_perf_now_ms();
     TokList *toks = lex_source(arena, file, src, srclen, diag);
+    zag_perf_add(ZP_LEX, zag_perf_now_ms() - t_lex0);
     if (diag_has_errors(diag)) { diag_emit(diag, stderr); return EXIT_FAIL; }
 
     /* stage 2: parse */
+    double t_stage = zag_perf_now_ms();
     Program *prog = parse_tokens(arena, toks, file, NULL, diag);
+    zag_perf_add(ZP_PARSE, zag_perf_now_ms() - t_stage);
     if (diag_has_errors(diag)) { diag_emit(diag, stderr); return EXIT_FAIL; }
 
     /* stage 3: modules + semantic analysis */
+    t_stage = zag_perf_now_ms();
     ModuleLoader *mods = mod_loader_create(arena, diag, file);
     int semrc = sem_analyze(arena, prog, mods, diag);
+    zag_perf_add(ZP_RESOLVE, zag_perf_now_ms() - t_stage);
     if (diag_has_errors(diag)) { diag_emit(diag, stderr); return EXIT_FAIL; }
     (void)semrc;
 
@@ -251,7 +259,9 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
     }
 
     /* stage 4: ZIR */
+    t_stage = zag_perf_now_ms();
     ZModule *zir = zir_gen_module(arena, prog, mods, diag);
+    zag_perf_add(ZP_ZIR, zag_perf_now_ms() - t_stage);
     if (diag_has_errors(diag)) { diag_emit(diag, stderr); return EXIT_FAIL; }
 
     if (req->print_zir_stdout) {
@@ -261,6 +271,11 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
     }
 
     /* stage 5: backend */
+    if (zag_llvm_ensure() != 0) {
+        diag_error(diag, loc_make(NULL, 0, 0), "%s", zag_llvm_error());
+        diag_emit(diag, stderr);
+        return EXIT_FAIL;
+    }
     bool is_native = true;
     char *triple = resolve_triple(arena, req->target_spec, &is_native);
 
@@ -309,10 +324,12 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
     bopts.out_ir = req->emit_llvm || req->print_ir_stdout ? ir_path : NULL;
     bopts.module_name = stem;
 
+    t_stage = zag_perf_now_ms();
     if (backend_compile(arena, zir, diag, &bopts) != 0) {
         diag_emit(diag, stderr);
         return EXIT_FAIL;
     }
+    zag_perf_add(ZP_LLVM_IR, zag_perf_now_ms() - t_stage);
 
     if (req->print_ir_stdout) {
         char *ir = NULL;
@@ -335,10 +352,12 @@ static int compile_file(Arena *arena, Diag *diag, BuildRequest *req, char **out_
     lopts.out_exe = exe_path;
     lopts.triple = triple;
     lopts.is_native = is_native;
+    t_stage = zag_perf_now_ms();
     if (linker_link(arena, diag, &lopts) != 0) {
         diag_emit(diag, stderr);
         return EXIT_FAIL;
     }
+    zag_perf_add(ZP_LINK, zag_perf_now_ms() - t_stage);
 
     if (out_exe) *out_exe = exe_path;
     return EXIT_OK;
@@ -408,9 +427,13 @@ static void print_check_report(const CheckOutcome *out) {
     printf("source bytes hashed: %llu\n", (unsigned long long)st->bytes_hashed);
     printf("incremental: %s%s\n", out->used_incremental ? "yes" : "no",
            out->fallback ? " (safe full fallback)" : "");
-    printf("timings: total %.2f ms (hash %.2f, load %.2f, body %.2f, write %.2f, fallback %.2f)\n",
-           out->total_ms, out->hash_ms, out->load_ms, out->body_ms, out->write_ms,
-           out->fallback_ms);
+    printf("memory: peak RSS %.1f MB, arena %.1f MB (%llu chunks, %llu allocations)\n",
+           (double)zag_rss_peak_kb() / 1024.0, (double)zag_perf.alloc_bytes / (1024.0 * 1024.0),
+           (unsigned long long)zag_perf.chunks, (unsigned long long)zag_perf.allocs);
+    printf("timings: total %.2f ms (hash %.2f, load %.2f [lex %.2f, parse %.2f, "
+           "module %.2f], body %.2f, write %.2f, fallback %.2f)\n",
+           out->total_ms, out->hash_ms, out->load_ms, out->lex_ms, out->parse_ms,
+           out->module_ms, out->body_ms, out->write_ms, out->fallback_ms);
 }
 
 static int cmd_check(int argc, char **argv) {
@@ -492,6 +515,27 @@ static int cmd_emit_zir(const char *file) {
     return rc;
 }
 
+/* Opt-in report for `zag build --stats` / `--timings`: stage times and memory,
+ * kept out of the normal output. */
+static void print_build_report(const char *exe, int rc) {
+    printf("stage timings (ms):\n");
+    double sum = 0;
+    for (int i = 0; i < ZP_COUNT; i++) {
+        if (zag_perf.stage_ms[i] <= 0.0) continue;
+        printf("  %-14s %8.2f\n", zag_stage_name((ZagStage)i), zag_perf.stage_ms[i]);
+        sum += zag_perf.stage_ms[i];
+    }
+    printf("  %-14s %8.2f\n", "sum", sum);
+    printf("memory: peak RSS %.1f MB, arena %.1f MB (%llu chunks, %llu allocations)\n",
+           (double)zag_rss_peak_kb() / 1024.0, (double)zag_perf.alloc_bytes / (1024.0 * 1024.0),
+           (unsigned long long)zag_perf.chunks, (unsigned long long)zag_perf.allocs);
+    if (exe) {
+        uint64_t sz = file_size_bytes(exe);
+        if (sz) printf("executable: %s (%llu bytes)\n", exe, (unsigned long long)sz);
+    }
+    (void)rc;
+}
+
 static int cmd_build_run(int argc, char **argv, bool run) {
     const char *file = NULL;
     const char *out_name = NULL;
@@ -500,6 +544,7 @@ static int cmd_build_run(int argc, char **argv, bool run) {
     int opt = 0;
     bool emit_llvm = false, emit_zir = false, keep_obj = false;
     bool emit_obj_only = false;
+    bool report = false;
 
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -522,6 +567,8 @@ static int cmd_build_run(int argc, char **argv, bool run) {
         }
         else if (!strcmp(a, "--emit-llvm")) emit_llvm = true;
         else if (!strcmp(a, "--emit-zir")) emit_zir = true;
+        else if (!strcmp(a, "--stats") || !strcmp(a, "--timings") || !strcmp(a, "--profile"))
+            report = true;
         else if (!strcmp(a, "--emit-obj")) { emit_obj_only = true; keep_obj = true; }
         else if (!strcmp(a, "--emit-obj-only")) { emit_obj_only = true; keep_obj = true; }
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { print_help(stdout); return EXIT_OK; }
@@ -557,6 +604,7 @@ static int cmd_build_run(int argc, char **argv, bool run) {
 
     char *exe = NULL;
     int rc = compile_file(a, diag, &req, &exe);
+    if (report) print_build_report(exe, rc);
     if (rc == EXIT_OK && run && exe) {
         rc = run_process(a, exe);
     }

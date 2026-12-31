@@ -68,20 +68,30 @@ static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Lo
 /* Ownership / borrow helpers                                           */
 /* ------------------------------------------------------------------ */
 
+/* Borrow flags live for one statement. Walking every scope for every
+ * statement was O(statements x locals) in a function; instead the variables
+ * that actually carry a flag are remembered and only those are cleared. */
 static void own_clear_borrows(Sem *s) {
-    for (Scope *sc = s->scope; sc; sc = sc->parent)
-        for (size_t i = 0; i < sc->vars.count; i++) {
-            VarSym *v = (VarSym *)sc->vars.items[i];
-            v->mut_borrowed = false;
-            v->imm_borrowed = false;
-        }
+    for (size_t i = 0; i < s->borrowed.count; i++) {
+        VarSym *v = (VarSym *)s->borrowed.items[i];
+        v->mut_borrowed = false;
+        v->imm_borrowed = false;
+    }
+    s->borrowed.count = 0;
+}
+
+static void own_set_borrow(Sem *s, VarSym *v, bool is_mut) {
+    if (!v->mut_borrowed && !v->imm_borrowed)
+        ptrlist_push(&s->borrowed, v);
+    if (is_mut) v->mut_borrowed = true;
+    else v->imm_borrowed = true;
 }
 
 static bool expr_is_owning(Expr *e) {
     if (!e) return false;
     switch (e->kind) {
     case EX_CALL:   return e->builtin == BI_ALLOC;
-    case EX_IDENT:  return e->sym && e->sym->owns;
+    case EX_IDENT:  return e->s.sym && e->s.sym->owns;
     case EX_CAST:   return expr_is_owning(e->u.cast.e);
     case EX_BINARY: return e->u.binary.op == BIN_ADD && e->type && type_is_str(e->type);
     default:        return false;
@@ -94,14 +104,14 @@ static void mark_append_reuse(Expr *value, Expr *target) {
     if (!value->type || !type_is_str(value->type)) return;
     Expr *lhs = value->u.binary.l;
     if (target->kind == EX_IDENT && lhs->kind == EX_IDENT &&
-        target->sym && lhs->sym == target->sym)
+        target->s.sym && lhs->s.sym == target->s.sym)
         value->append_owned = true;
 }
 
 static void own_transfer_from_expr(Expr *e) {
-    if (e && e->kind == EX_IDENT && e->sym && e->sym->owns) {
-        e->sym->owns = false;
-        e->sym->moved = true;
+    if (e && e->kind == EX_IDENT && e->s.sym && e->s.sym->owns) {
+        e->s.sym->owns = false;
+        e->s.sym->moved = true;
     }
 }
 
@@ -345,7 +355,7 @@ static Type *check_builtin_call(Sem *s, Expr *e, int which) {
             return NULL;
         }
         e->u.call.args[0] = NULL;   /* type marker; not an expression */
-        e->alloc_elem = elem;
+        e->s.elemtype = elem;
         Type *cnt = check_expr(s, e->u.call.args[1], NULL);
         if (!cnt) return NULL;
         if (!type_is_integer(cnt)) {
@@ -416,7 +426,7 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
                 diag_hint(s->diag, "is the function declared, or the module imported?");
             return NULL;
         }
-        e->fn = fd;
+        e->s.fn = fd;
         check_call_args(s, e, fd);
         return fd->ret;
     }
@@ -436,7 +446,7 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
                 }
                 if (ty && !type_is_void(ty)) {
                     e->builtin = BI_SIZEOF;
-                    e->alloc_elem = ty;
+                    e->s.elemtype = ty;
                     e->u.call.args[0] = NULL;   /* type marker, not an expression */
                     return ty_usize();
                 }
@@ -449,7 +459,7 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
                 diag_error(s->diag, e->loc, "module '%s' has no function '%s'", mod, fname);
                 return NULL;
             }
-            e->fn = fd;
+            e->s.fn = fd;
             check_call_args(s, e, fd);
             return fd->ret;
         }
@@ -563,7 +573,7 @@ static Type *check_field(Sem *s, Expr *e, Type *expected) {
     StructDecl *sd = base->sdecl;
     for (size_t i = 0; i < sd->nfields; i++) {
         if (!strcmp(sd->fields[i]->name, e->u.field.name)) {
-            e->field = sd->fields[i];
+            e->s.field = sd->fields[i];
             e->is_lvalue = e->u.field.base->is_lvalue;
             e->is_mut_lvalue = e->u.field.base->is_mut_lvalue;
             return sd->fields[i]->ty;
@@ -583,7 +593,7 @@ static Type *check_struct_lit(Sem *s, Expr *e, Type *expected) {
         diag_error(s->diag, e->loc, "unknown struct '%s' in struct literal", e->u.structlit.struct_name);
         return NULL;
     }
-    e->sdecl = sd;
+    e->s.sdecl = sd;
     Type *ty = ty_struct(s->arena, sd);
     if (expected && !type_eq(expected, ty)) {
         diag_error(s->diag, e->loc, "struct literal of type %s used where %s was expected",
@@ -631,7 +641,7 @@ static Type *check_arr_lit(Sem *s, Expr *e, Type *expected) {
     }
 
     /* repeat literal: [value; count] */
-    if (e->u.arrlit.repeat) {
+    if (e->repeat) {
         Type *t = check_expr(s, e->u.arrlit.elems[0], elemty);
         if (!t) return NULL;
         if (!elemty) elemty = t;
@@ -640,14 +650,13 @@ static Type *check_arr_lit(Sem *s, Expr *e, Type *expected) {
                        type_name(t), type_name(elemty));
             return NULL;
         }
-        if (have_expected && e->u.arrlit.rep_count != want_len) {
+        if (have_expected && e->u.arrlit.nelems != want_len) {
             diag_error(s->diag, e->loc, "repeat literal count %d does not match the declared length %d",
-                       (int)e->u.arrlit.rep_count, (int)want_len);
+                       (int)e->u.arrlit.nelems, (int)want_len);
             return NULL;
         }
-        e->arrlit_elem = elemty;
-        e->u.arrlit.nelems = e->u.arrlit.rep_count;
-        return ty_array(s->arena, elemty, e->u.arrlit.rep_count);
+        e->s.elemtype = elemty;
+        return ty_array(s->arena, elemty, e->u.arrlit.nelems);
     }
 
     if (e->u.arrlit.nelems == 0) {
@@ -678,7 +687,7 @@ static Type *check_arr_lit(Sem *s, Expr *e, Type *expected) {
                    (int)e->u.arrlit.nelems, (int)want_len);
         return NULL;
     }
-    e->arrlit_elem = elemty;
+    e->s.elemtype = elemty;
     return ty_array(s->arena, elemty, e->u.arrlit.nelems);
 }
 
@@ -717,7 +726,7 @@ static Type *check_addr(Sem *s, Expr *e, Type *expected) {
         return NULL;
     }
     if (s->ownership && !s->in_unsafe && e->u.addr.e->kind == EX_IDENT) {
-        VarSym *v = e->u.addr.e->sym;
+        VarSym *v = e->u.addr.e->s.sym;
         if (v) {
             if (e->u.addr.is_mut && (v->mut_borrowed || v->imm_borrowed)) {
                 diag_error(s->diag, e->loc, "cannot take '&mut %s': the value is already borrowed", v->name);
@@ -725,8 +734,7 @@ static Type *check_addr(Sem *s, Expr *e, Type *expected) {
             } else if (!e->u.addr.is_mut && v->mut_borrowed) {
                 diag_error(s->diag, e->loc, "cannot borrow '%s' immutably while it is mutably borrowed", v->name);
             }
-            if (e->u.addr.is_mut) v->mut_borrowed = true;
-            else v->imm_borrowed = true;
+            own_set_borrow(s, v, e->u.addr.is_mut);
         }
     }
     return ty_ptr(s->arena, inner, e->u.addr.is_mut);
@@ -900,7 +908,7 @@ static Type *check_expr_inner(Sem *s, Expr *e, Type *expected) {
             diag_hint(s->diag, "check the spelling, or declare it before use");
             return NULL;
         }
-        e->sym = v;
+        e->s.sym = v;
         e->is_lvalue = true;
         e->is_mut_lvalue = v->is_mut;
         if (s->ownership && !s->in_unsafe && !s->in_free && !s->in_assign_target) {
@@ -1030,11 +1038,11 @@ static void check_assign(Sem *s, Stmt *st) {
         mark_append_reuse(st->u.assign.value, target);
         bool owning = expr_is_owning(st->u.assign.value);
         if (owning) own_transfer_from_expr(st->u.assign.value);
-        if (target->kind == EX_IDENT && target->sym) {
-            target->sym->owns = owning;
-            target->sym->freed = false;
-            target->sym->moved = false;
-            target->sym->deferred_free = false;
+        if (target->kind == EX_IDENT && target->s.sym) {
+            target->s.sym->owns = owning;
+            target->s.sym->freed = false;
+            target->s.sym->moved = false;
+            target->s.sym->deferred_free = false;
         }
     }
 }
@@ -1056,7 +1064,7 @@ static void check_compound_assign(Sem *s, Stmt *st) {
     BinOp op = st->u.compound.op;
     if (type_is_str(tt) && op == BIN_ADD && type_is_str(vt)) {
         if (s->ownership && !s->in_unsafe && target->kind == EX_IDENT &&
-            target->sym)
+            target->s.sym)
             st->u.compound.append_owned = true;
         return;   /* s += t */
     }
@@ -1125,7 +1133,7 @@ static void check_for(Sem *s, Stmt *st) {
         return;
     }
     scope_push(s);
-    st->u.fors.sym = scope_declare(s, st->u.fors.varname, lt, false, st->u.fors.var_loc, false);
+    st->u.fors.sym = scope_declare(s, st->u.fors.varname, lt, false, st->loc, false);
     s->loop_depth++;
     check_block_inner(s, st->u.fors.body);
     s->loop_depth--;
@@ -1269,6 +1277,7 @@ Sem *sem_new(Arena *arena, Diag *diag, Program *prog, ModuleLoader *mods) {
     strmap_init(&s->fn_map, arena);
     strmap_init(&s->struct_map, arena);
     strmap_init(&s->module_map, arena);
+    ptrlist_init(&s->borrowed, arena);
     s->ownership = true;
     return s;
 }
@@ -1416,6 +1425,12 @@ void sem_check_program_bodies(Sem *s, Program *prog) {
         if (!fd->body || fd->analyzed) continue;
         fd->analyzed = true;
         check_fn_body(s, fd);
+    }
+    /* the transient scope scratch is the last thing body checking uses; drop
+     * its chunks instead of holding them until the process exits */
+    if (s->scratch) {
+        arena_destroy(s->scratch);
+        s->scratch = NULL;
     }
 }
 

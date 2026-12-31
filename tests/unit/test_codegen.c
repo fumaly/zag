@@ -15,6 +15,8 @@
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 
+#include "llvm/llvm_dyn.h"
+
 /* full pipeline up to a ZModule */
 static ZModule *build_zir(const char *src, Diag **out_diag) {
     static Arena *a = NULL;
@@ -139,6 +141,10 @@ static void test_optimization_changes_ir(void) {
 }
 
 int main(void) {
+    if (zag_llvm_ensure() != 0) {
+        fprintf(stderr, "zag: %s\n", zag_llvm_error());
+        return 1;
+    }
     LLVMInitializeX86TargetInfo();
     LLVMInitializeX86Target();
     LLVMInitializeX86TargetMC();

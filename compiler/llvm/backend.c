@@ -19,6 +19,8 @@
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Error.h>
 
+#include "llvm_dyn.h"
+
 /* ------------------------------------------------------------------ */
 /* backend context                                                      */
 /* ------------------------------------------------------------------ */
@@ -55,7 +57,7 @@ static void bk_diag(Bk *bk, const char *fmt, ...) {
 }
 
 const char *backend_llvm_version(void) {
-    static char buf[64];
+    static char buf[128];
     snprintf(buf, sizeof buf, "%d.%d.%d", 19, 1, 1);
     return buf;
 }
@@ -1010,6 +1012,10 @@ static void init_targets(void) {
 }
 
 int backend_compile(Arena *arena, ZModule *zir, Diag *diag, const BackendOptions *opts) {
+    if (zag_llvm_ensure() != 0) {
+        diag_error(diag, loc_make(NULL, 0, 0), "%s", zag_llvm_error());
+        return 1;
+    }
     init_targets();
 
     Bk bk;
@@ -1070,9 +1076,11 @@ int backend_compile(Arena *arena, ZModule *zir, Diag *diag, const BackendOptions
 
     /* optimization pipeline */
     if (!diag_has_errors(diag)) {
+        double t_opt = zag_perf_now_ms();
         if (optimizer_run(bk.mod, tm, opts->opt_level, bk.diag) != 0) {
             /* errors reported through diag */
         }
+        zag_perf_add(ZP_LLVM_OPT, zag_perf_now_ms() - t_opt);
     }
 
     /* optional IR dump (after optimization, so -O levels are visible) */
@@ -1085,12 +1093,14 @@ int backend_compile(Arena *arena, ZModule *zir, Diag *diag, const BackendOptions
     int rc = 1;
     if (!diag_has_errors(diag)) {
         err = NULL;
+        double t_emit = zag_perf_now_ms();
         if (LLVMTargetMachineEmitToFile(tm, bk.mod, opts->out_obj, LLVMObjectFile, &err)) {
             bk_diag(&bk, "object file emission failed: %s", err ? err : "?");
             LLVMDisposeMessage(err);
         } else {
             rc = 0;
         }
+        zag_perf_add(ZP_LLVM_EMIT, zag_perf_now_ms() - t_emit);
     }
 
     /* the datalayout was created with LLVMCreateTargetDataLayout (a copy the

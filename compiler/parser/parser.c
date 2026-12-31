@@ -22,7 +22,8 @@ typedef struct {
     Token *toks;
     size_t count;
     size_t pos;
-    Arena *arena;
+    Arena *arena;      /* declarations: kept for the whole compilation */
+    Arena *body;       /* statements/expressions: may be released per module */
     Diag *diag;
     const char *filename;
     const char *module_name;
@@ -111,7 +112,7 @@ static Type *parse_type(Parser *p) {
                        tok_kind_name(cur(p)->kind));
             return NULL;
         }
-        if (len->ival == 0) {
+        if (len->v.ival == 0) {
             diag_error(p->diag, len->loc, "array length must be at least 1");
         }
         if (!match(p, TOK_RBRACKET)) {
@@ -119,7 +120,7 @@ static Type *parse_type(Parser *p) {
                        tok_kind_name(cur(p)->kind));
             return NULL;
         }
-        return ty_array(p->arena, elem, len->ival);
+        return ty_array(p->arena, elem, len->v.ival);
     }
     diag_error(p->diag, t->loc, "expected a type, found %s", tok_kind_name(t->kind));
     return NULL;
@@ -178,34 +179,34 @@ static Expr *parse_primary(Parser *p) {
     switch (t->kind) {
     case TOK_INT: {
         advance(p);
-        Expr *e = expr_new(p->arena, EX_INT, t->loc);
-        e->u.intlit.ival = t->ival;
+        Expr *e = expr_new(p->body, EX_INT, t->loc);
+        e->u.intlit.ival = t->v.ival;
         e->u.intlit.neg = false;
         return e;
     }
     case TOK_FLOAT: {
         advance(p);
-        Expr *e = expr_new(p->arena, EX_FLOAT, t->loc);
-        e->u.floatlit.fval = t->fval;
+        Expr *e = expr_new(p->body, EX_FLOAT, t->loc);
+        e->u.floatlit.fval = t->v.fval;
         return e;
     }
     case TOK_STRING: {
         advance(p);
-        Expr *e = expr_new(p->arena, EX_STRING, t->loc);
+        Expr *e = expr_new(p->body, EX_STRING, t->loc);
         /* token buffers may live in a temporary lexer arena */
-        e->u.strlit.str = arena_memdup(p->arena, t->str_val ? t->str_val : "", t->str_len + 1);
-        e->u.strlit.len = t->str_len;
+        e->u.strlit.str = arena_memdup(p->body, t->v.str.val ? t->v.str.val : "", t->v.str.len + 1);
+        e->u.strlit.len = t->v.str.len;
         return e;
     }
     case TOK_KW_TRUE: case TOK_KW_FALSE: {
         advance(p);
-        Expr *e = expr_new(p->arena, EX_BOOL, t->loc);
+        Expr *e = expr_new(p->body, EX_BOOL, t->loc);
         e->u.boollit.bval = t->kind == TOK_KW_TRUE;
         return e;
     }
     case TOK_IDENT: {
         advance(p);
-        Expr *e = expr_new(p->arena, EX_IDENT, t->loc);
+        Expr *e = expr_new(p->body, EX_IDENT, t->loc);
         e->u.ident.name = arena_intern(p->arena, t->text, t->text_len);
         return e;
     }
@@ -219,7 +220,7 @@ static Expr *parse_primary(Parser *p) {
     case TOK_LBRACKET: {
         /* array literal: [expr, expr, ...] or repeat literal [expr; N] */
         advance(p);
-        PtrList elems; ptrlist_init(&elems, p->arena);
+        PtrList elems; ptrlist_init(&elems, p->body);
         Expr *first = NULL;
         if (!check(p, TOK_RBRACKET)) {
             first = parse_expr(p);
@@ -234,17 +235,16 @@ static Expr *parse_primary(Parser *p) {
                            "expected an integer repeat count after ';', found %s", tok_kind_name(len->kind));
                 return NULL;
             }
-            if (len->ival == 0) {
+            if (len->v.ival == 0) {
                 diag_error(p->diag, len->loc, "array repeat count must be at least 1");
             }
             if (!match(p, TOK_RBRACKET))
                 diag_error(p->diag, cur(p)->loc, "expected ']' to close array literal");
             if (!first) return NULL;
-            Expr *e = expr_new(p->arena, EX_ARR_LIT, t->loc);
+            Expr *e = expr_new(p->body, EX_ARR_LIT, t->loc);
             e->u.arrlit.elems = (Expr **)elems.items;
-            e->u.arrlit.nelems = 1;
-            e->u.arrlit.repeat = true;
-            e->u.arrlit.rep_count = len->ival;
+            e->u.arrlit.nelems = len->v.ival;
+            e->repeat = true;
             return e;
         }
         if (first) {
@@ -256,7 +256,7 @@ static Expr *parse_primary(Parser *p) {
         if (!match(p, TOK_RBRACKET))
             diag_error(p->diag, cur(p)->loc, "expected ']' to close array literal, found %s",
                        tok_kind_name(cur(p)->kind));
-        Expr *e = expr_new(p->arena, EX_ARR_LIT, t->loc);
+        Expr *e = expr_new(p->body, EX_ARR_LIT, t->loc);
         e->u.arrlit.elems = (Expr **)elems.items;
         e->u.arrlit.nelems = elems.count;
         return e;
@@ -274,15 +274,15 @@ static Expr *parse_struct_literal(Parser *p, Expr *base, Token *lbrace) {
     if (base->kind == EX_IDENT) {
         name = base->u.ident.name;
     } else if (base->kind == EX_FIELD && base->u.field.base->kind == EX_IDENT) {
-        StrBuf sb; sb_init(&sb, p->arena);
+        StrBuf sb; sb_init(&sb, p->body);
         sb_printf(&sb, "%s.%s", base->u.field.base->u.ident.name, base->u.field.name);
-        name = arena_strdup(p->arena, sb_cstr(&sb));
+        name = arena_strdup(p->body, sb_cstr(&sb));
     } else {
         diag_error(p->diag, lbrace->loc, "invalid struct literal base expression");
         return NULL;
     }
 
-    PtrList fields; ptrlist_init(&fields, p->arena);
+    PtrList fields; ptrlist_init(&fields, p->body);
     if (!check(p, TOK_RBRACE)) {
         do {
             Token *fname_tok = cur(p);
@@ -303,7 +303,7 @@ static Expr *parse_struct_literal(Parser *p, Expr *base, Token *lbrace) {
             }
             Expr *val = parse_expr(p);
             if (!val) continue;
-            FieldInit *fi = (FieldInit *)arena_calloc(p->arena, sizeof(FieldInit));
+            FieldInit *fi = (FieldInit *)arena_calloc(p->body, sizeof(FieldInit));
             fi->name = fname;
             fi->loc = fname_tok->loc;
             fi->val = val;
@@ -314,7 +314,7 @@ static Expr *parse_struct_literal(Parser *p, Expr *base, Token *lbrace) {
         diag_error(p->diag, cur(p)->loc, "expected '}' to close struct literal, found %s",
                    tok_kind_name(cur(p)->kind));
 
-    Expr *e = expr_new(p->arena, EX_STRUCT_LIT, base->loc);
+    Expr *e = expr_new(p->body, EX_STRUCT_LIT, base->loc);
     e->u.structlit.struct_name = name;
     e->u.structlit.fields = (FieldInit **)fields.items;
     e->u.structlit.nfields = fields.count;
@@ -337,7 +337,7 @@ static Expr *parse_postfix(Parser *p) {
                     if (a) {
                         if (nargs == argcap) {
                             size_t ncap = argcap ? argcap * 2 : 4;
-                            Expr **na = (Expr **)arena_alloc(p->arena, ncap * sizeof(Expr *));
+                            Expr **na = (Expr **)arena_alloc(p->body, ncap * sizeof(Expr *));
                             if (nargs) memcpy(na, args, nargs * sizeof(Expr *));
                             args = na;
                             argcap = ncap;
@@ -348,7 +348,7 @@ static Expr *parse_postfix(Parser *p) {
             }
             if (!match(p, TOK_RPAREN))
                 diag_error(p->diag, cur(p)->loc, "expected ')' to close call arguments");
-            Expr *c = expr_new(p->arena, EX_CALL, t->loc);
+            Expr *c = expr_new(p->body, EX_CALL, t->loc);
             c->u.call.callee = e;
             c->u.call.args = args;
             c->u.call.nargs = nargs;
@@ -363,7 +363,7 @@ static Expr *parse_postfix(Parser *p) {
                 Expr *idx2 = parse_expr(p);
                 if (!match(p, TOK_RBRACKET))
                     diag_error(p->diag, cur(p)->loc, "expected ']' to close slice expression");
-                Expr *sl = expr_new(p->arena, EX_SLICE, t->loc);
+                Expr *sl = expr_new(p->body, EX_SLICE, t->loc);
                 sl->u.slice.base = e;
                 sl->u.slice.lo = idx1;
                 sl->u.slice.hi = idx2;
@@ -371,7 +371,7 @@ static Expr *parse_postfix(Parser *p) {
             } else {
                 if (!match(p, TOK_RBRACKET))
                     diag_error(p->diag, cur(p)->loc, "expected ']' to close index expression");
-                Expr *ix = expr_new(p->arena, EX_INDEX, t->loc);
+                Expr *ix = expr_new(p->body, EX_INDEX, t->loc);
                 ix->u.index.base = e;
                 ix->u.index.index = idx1;
                 e = ix;
@@ -386,7 +386,7 @@ static Expr *parse_postfix(Parser *p) {
                            tok_kind_name(name->kind));
                 return e;
             }
-            Expr *f = expr_new(p->arena, EX_FIELD, t->loc);
+            Expr *f = expr_new(p->body, EX_FIELD, t->loc);
             f->u.field.base = e;
             f->u.field.name = arena_intern(p->arena, name->text, name->text_len);
             e = f;
@@ -396,7 +396,7 @@ static Expr *parse_postfix(Parser *p) {
             advance(p);
             Type *to = parse_type(p);
             if (!to) return e;
-            Expr *c = expr_new(p->arena, EX_CAST, t->loc);
+            Expr *c = expr_new(p->body, EX_CAST, t->loc);
             c->u.cast.e = e;
             c->u.cast.to = to;
             e = c;
@@ -419,22 +419,22 @@ static Expr *parse_unary(Parser *p) {
         if (check2(p, TOK_INT)) {
             advance(p);
             Token *num = advance(p);
-            Expr *e = expr_new(p->arena, EX_INT, t->loc);
-            e->u.intlit.ival = num->ival;
+            Expr *e = expr_new(p->body, EX_INT, t->loc);
+            e->u.intlit.ival = num->v.ival;
             e->u.intlit.neg = true;
             return e;
         }
         if (check2(p, TOK_FLOAT)) {
             advance(p);
             Token *num = advance(p);
-            Expr *e = expr_new(p->arena, EX_FLOAT, t->loc);
-            e->u.floatlit.fval = -num->fval;
+            Expr *e = expr_new(p->body, EX_FLOAT, t->loc);
+            e->u.floatlit.fval = -num->v.fval;
             return e;
         }
         advance(p);
         Expr *inner = parse_unary(p);
         if (!inner) return NULL;
-        Expr *e = expr_new(p->arena, EX_UNARY, t->loc);
+        Expr *e = expr_new(p->body, EX_UNARY, t->loc);
         e->u.unary.op = UN_NEG;
         e->u.unary.e = inner;
         return e;
@@ -443,7 +443,7 @@ static Expr *parse_unary(Parser *p) {
         advance(p);
         Expr *inner = parse_unary(p);
         if (!inner) return NULL;
-        Expr *e = expr_new(p->arena, EX_UNARY, t->loc);
+        Expr *e = expr_new(p->body, EX_UNARY, t->loc);
         e->u.unary.op = (t->kind == TOK_BANG) ? UN_NOT : UN_BITNOT;
         e->u.unary.e = inner;
         return e;
@@ -452,7 +452,7 @@ static Expr *parse_unary(Parser *p) {
         advance(p);
         Expr *inner = parse_unary(p);
         if (!inner) return NULL;
-        Expr *e = expr_new(p->arena, EX_DEREF, t->loc);
+        Expr *e = expr_new(p->body, EX_DEREF, t->loc);
         e->u.deref = inner;
         return e;
     }
@@ -462,7 +462,7 @@ static Expr *parse_unary(Parser *p) {
         if (check(p, TOK_KW_MUT)) { advance(p); is_mut = true; }
         Expr *inner = parse_unary(p);
         if (!inner) return NULL;
-        Expr *e = expr_new(p->arena, EX_ADDR, t->loc);
+        Expr *e = expr_new(p->body, EX_ADDR, t->loc);
         e->u.addr.is_mut = is_mut;
         e->u.addr.e = inner;
         return e;
@@ -480,7 +480,7 @@ static Expr *parse_expr_prec(Parser *p, int min_prec) {
         Token *opt = advance(p);
         Expr *rhs = parse_expr_prec(p, prec + 1);
         if (!rhs) return NULL;
-        Expr *e = expr_new(p->arena, EX_BINARY, opt->loc);
+        Expr *e = expr_new(p->body, EX_BINARY, opt->loc);
         e->u.binary.op = bin_from_tok(k);
         e->u.binary.l = lhs;
         e->u.binary.r = rhs;
@@ -499,7 +499,7 @@ static Expr *parse_range_or_expr(Parser *p) {
         Token *dot = advance(p);
         Expr *hi = parse_expr(p);
         if (!hi) return NULL;
-        Expr *r = expr_new(p->arena, EX_RANGE, dot->loc);
+        Expr *r = expr_new(p->body, EX_RANGE, dot->loc);
         r->u.range.lo = e;
         r->u.range.hi = hi;
         return r;
@@ -551,7 +551,7 @@ static Stmt *parse_stmt(Parser *p) {
                        tok_kind_name(cur(p)->kind));
             diag_hint(p->diag, "declarations must end with a semicolon");
         }
-        Stmt *s = stmt_new(p->arena, ST_VAR, t->loc);
+        Stmt *s = stmt_new(p->body, ST_VAR, t->loc);
         s->u.var.is_mut = is_mut;
         s->u.var.name = vname;
         s->u.var.ty = ty;
@@ -572,7 +572,7 @@ static Stmt *parse_stmt(Parser *p) {
                 elseb = parse_block_stmts(p, "else body");
             }
         }
-        Stmt *s = stmt_new(p->arena, ST_IF, t->loc);
+        Stmt *s = stmt_new(p->body, ST_IF, t->loc);
         s->u.ifs.cond = cond;
         s->u.ifs.thenb = thenb;
         s->u.ifs.elseb = elseb;
@@ -583,7 +583,7 @@ static Stmt *parse_stmt(Parser *p) {
         Expr *cond = parse_cond_expr(p);
         if (!cond) return NULL;
         Stmt *body = parse_block_stmts(p, "while body");
-        Stmt *s = stmt_new(p->arena, ST_WHILE, t->loc);
+        Stmt *s = stmt_new(p->body, ST_WHILE, t->loc);
         s->u.whiles.cond = cond;
         s->u.whiles.body = body;
         return s;
@@ -605,9 +605,8 @@ static Stmt *parse_stmt(Parser *p) {
         p->no_struct_lit = saved;
         if (!range) return NULL;
         Stmt *body = parse_block_stmts(p, "for body");
-        Stmt *s = stmt_new(p->arena, ST_FOR, t->loc);
+        Stmt *s = stmt_new(p->body, ST_FOR, t->loc);
         s->u.fors.varname = vname;
-        s->u.fors.var_loc = var->loc;
         s->u.fors.lo = (range->kind == EX_RANGE) ? range->u.range.lo : range;
         s->u.fors.hi = (range->kind == EX_RANGE) ? range->u.range.hi : NULL;
         s->u.fors.body = body;
@@ -623,7 +622,7 @@ static Stmt *parse_stmt(Parser *p) {
         if (!match(p, TOK_SEMI))
             diag_error(p->diag, cur(p)->loc, "expected ';' after return statement, found %s",
                        tok_kind_name(cur(p)->kind));
-        Stmt *s = stmt_new(p->arena, ST_RETURN, t->loc);
+        Stmt *s = stmt_new(p->body, ST_RETURN, t->loc);
         s->u.ret_expr = val;
         return s;
     }
@@ -631,13 +630,13 @@ static Stmt *parse_stmt(Parser *p) {
         advance(p);
         if (!match(p, TOK_SEMI))
             diag_error(p->diag, cur(p)->loc, "expected ';' after 'break'");
-        return stmt_new(p->arena, ST_BREAK, t->loc);
+        return stmt_new(p->body, ST_BREAK, t->loc);
     }
     case TOK_KW_CONTINUE: {
         advance(p);
         if (!match(p, TOK_SEMI))
             diag_error(p->diag, cur(p)->loc, "expected ';' after 'continue'");
-        return stmt_new(p->arena, ST_CONTINUE, t->loc);
+        return stmt_new(p->body, ST_CONTINUE, t->loc);
     }
     case TOK_KW_DEFER: {
         advance(p);
@@ -648,14 +647,14 @@ static Stmt *parse_stmt(Parser *p) {
             diag_error(p->diag, inner->loc, "deferred action must be an expression, assignment, or block");
             return NULL;
         }
-        Stmt *s = stmt_new(p->arena, ST_DEFER, t->loc);
+        Stmt *s = stmt_new(p->body, ST_DEFER, t->loc);
         s->u.defer_stmt = inner;
         return s;
     }
     case TOK_KW_UNSAFE: {
         advance(p);
         Stmt *body = parse_block_stmts(p, "unsafe block");
-        Stmt *s = stmt_new(p->arena, ST_UNSAFE, t->loc);
+        Stmt *s = stmt_new(p->body, ST_UNSAFE, t->loc);
         s->u.unsafe_block = body;
         return s;
     }
@@ -677,7 +676,7 @@ static Stmt *parse_stmt(Parser *p) {
             if (!match(p, TOK_SEMI))
                 diag_error(p->diag, cur(p)->loc, "expected ';' after assignment, found %s",
                            tok_kind_name(cur(p)->kind));
-            Stmt *s = stmt_new(p->arena, ST_ASSIGN, t->loc);
+            Stmt *s = stmt_new(p->body, ST_ASSIGN, t->loc);
             s->u.assign.target = e;
             s->u.assign.value = value;
             return s;
@@ -699,7 +698,7 @@ static Stmt *parse_stmt(Parser *p) {
             if (!match(p, TOK_SEMI))
                 diag_error(p->diag, cur(p)->loc, "expected ';' after compound assignment, found %s",
                            tok_kind_name(cur(p)->kind));
-            Stmt *s = stmt_new(p->arena, ST_COMPOUND, t->loc);
+            Stmt *s = stmt_new(p->body, ST_COMPOUND, t->loc);
             s->u.compound.op = op;
             s->u.compound.target = e;
             s->u.compound.value = value;
@@ -709,7 +708,7 @@ static Stmt *parse_stmt(Parser *p) {
             diag_error(p->diag, cur(p)->loc, "expected ';' after expression statement, found %s",
                        tok_kind_name(cur(p)->kind));
         }
-        Stmt *s = stmt_new(p->arena, ST_EXPR, t->loc);
+        Stmt *s = stmt_new(p->body, ST_EXPR, t->loc);
         s->u.expr = e;
         return s;
     }
@@ -725,13 +724,13 @@ static Stmt *parse_block_stmts(Parser *p, const char *ctx) {
         static const TokKind stops[] = { TOK_RBRACE, TOK_EOF };
         synchronize(p, stops, 2);
         match(p, TOK_RBRACE);
-        Stmt *blk = stmt_new(p->arena, ST_BLOCK, lbrace->loc);
+        Stmt *blk = stmt_new(p->body, ST_BLOCK, lbrace->loc);
         blk->u.block.stmts = NULL;
         blk->u.block.n = 0;
         return blk;
     }
-    Stmt *blk = stmt_new(p->arena, ST_BLOCK, lbrace->loc);
-    PtrList stmts; ptrlist_init(&stmts, p->arena);
+    Stmt *blk = stmt_new(p->body, ST_BLOCK, lbrace->loc);
+    PtrList stmts; ptrlist_init(&stmts, p->body);
     while (!check(p, TOK_RBRACE) && !check(p, TOK_EOF)) {
         Stmt *s = parse_stmt(p);
         if (s) ptrlist_push(&stmts, s);
@@ -899,6 +898,12 @@ static FnDecl *parse_fn(Parser *p, bool is_extern) {
 
 Program *parse_tokens(Arena *arena, TokList *toks, const char *filename,
                       const char *module_name, Diag *diag) {
+    return parse_tokens_into(arena, arena, toks, filename, module_name, diag);
+}
+
+Program *parse_tokens_into(Arena *arena, Arena *body, TokList *toks,
+                          const char *filename, const char *module_name,
+                          Diag *diag) {
     types_init(arena);
     Parser p;
     memset(&p, 0, sizeof p);
@@ -906,6 +911,7 @@ Program *parse_tokens(Arena *arena, TokList *toks, const char *filename,
     p.count = toks->count;
     p.pos = 0;
     p.arena = arena;
+    p.body = body;
     p.diag = diag;
     p.filename = filename;
     p.module_name = module_name;

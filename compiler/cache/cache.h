@@ -71,6 +71,7 @@ typedef struct CacheDB {
     const char *tag;
     uint64_t tag_hash;
     bool enabled;
+    bool dir_ready;             /* cache directory verified this run */
     CacheStats stats;
     StrMap entries;             /* path -> CacheEntry* */
 } CacheDB;

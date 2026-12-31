@@ -8,10 +8,118 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
+#include <psapi.h>
 #define mkdir(path, mode) _mkdir(path)
 #else
 #include <dirent.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 #endif
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Performance counters                                                 */
+/* ------------------------------------------------------------------ */
+
+ZagPerf zag_perf;
+
+void zag_perf_reset(void) {
+    memset(&zag_perf, 0, sizeof zag_perf);
+    zag_perf.start_ms = 0;
+}
+
+double zag_perf_now_ms(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq;
+    static int have_freq = 0;
+    LARGE_INTEGER now;
+    if (!have_freq) {
+        QueryPerformanceFrequency(&freq);
+        have_freq = 1;
+    }
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
+void zag_perf_add(ZagStage s, double ms) {
+    if ((int)s >= 0 && s < ZP_COUNT) zag_perf.stage_ms[s] += ms;
+}
+
+long zag_rss_kb(void) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+        return (long)(pmc.WorkingSetSize / 1024);
+    return 0;
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long total = 0, resident = 0;
+    int n = fscanf(f, "%lu %lu", &total, &resident);
+    fclose(f);
+    if (n != 2) return 0;
+    long page = (long)(sysconf(_SC_PAGESIZE) / 1024);
+    return (long)resident * (page ? page : 4);
+#elif defined(__APPLE__)
+    /* _POSIX_C_SOURCE hides ru_maxrss, so ask the kernel directly. */
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (long)(info.resident_size / 1024);
+#else
+    return 0;
+#endif
+}
+
+long zag_rss_peak_kb(void) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+        return (long)(pmc.PeakWorkingSetSize / 1024);
+    return 0;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (long)(info.resident_size_max / 1024);
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)ru.ru_maxrss;  /* already KiB */
+    return 0;
+#endif
+}
+
+const char *zag_stage_name(ZagStage s) {
+    switch (s) {
+    case ZP_LEX: return "lex";
+    case ZP_PARSE: return "parse";
+    case ZP_RESOLVE: return "resolve";
+    case ZP_SEM: return "check bodies";
+    case ZP_ZIR: return "zir";
+    case ZP_LLVM_IR: return "llvm ir";
+    case ZP_LLVM_OPT: return "llvm opt";
+    case ZP_LLVM_EMIT: return "object emit";
+    case ZP_LINK: return "link";
+    case ZP_HASH: return "hash";
+    case ZP_CACHE_READ: return "cache read";
+    case ZP_CACHE_WRITE: return "cache write";
+    case ZP_RUNTIME_BUILD: return "runtime build";
+    default: return "?";
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Arena                                                                */
@@ -38,10 +146,12 @@ static ArenaChunk *chunk_new(size_t want) {
     c->next = NULL;
     c->used = 0;
     c->cap = want;
+    zag_perf.chunks++;
     return c;
 }
 
 Arena *arena_create(void) {
+    zag_perf.arenas++;
     Arena *a = (Arena *)calloc(1, sizeof(Arena));
     if (!a) {
         fprintf(stderr, "zag: out of memory\n");
@@ -111,6 +221,8 @@ void *arena_alloc(Arena *a, size_t n) {
     void *p = chunk_data(c) + c->used;
     c->used += n;
     a->total += n;
+    zag_perf.allocs++;
+    zag_perf.alloc_bytes += n;
     return p;
 }
 
@@ -524,30 +636,37 @@ int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *ou
 #include <unistd.h>
 #include <errno.h>
 
+static _Thread_local unsigned char *g_hash_buf;
+static _Thread_local size_t g_hash_cap;
+
+void hash_file_fast_release(void) {
+    free(g_hash_buf);
+    g_hash_buf = NULL;
+    g_hash_cap = 0;
+}
+
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
     /* Reads until EOF instead of stat-ing first: one less syscall per file,
      * which matters when a warm check hashes thousands of small sources. The
      * buffer is thread-local and reused, so repeated calls do not allocate. */
-    static _Thread_local unsigned char *buf;
-    static _Thread_local size_t cap;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    if (cap < 65536) {
-        unsigned char *nb = (unsigned char *)realloc(buf, 65536);
+    if (g_hash_cap < 65536) {
+        unsigned char *nb = (unsigned char *)realloc(g_hash_buf, 65536);
         if (!nb) { close(fd); return -1; }
-        buf = nb;
-        cap = 65536;
+        g_hash_buf = nb;
+        g_hash_cap = 65536;
     }
     size_t off = 0;
     for (;;) {
-        if (off == cap) {
-            size_t ncap = cap * 2;
-            unsigned char *nb = (unsigned char *)realloc(buf, ncap);
+        if (off == g_hash_cap) {
+            size_t ncap = g_hash_cap * 2;
+            unsigned char *nb = (unsigned char *)realloc(g_hash_buf, ncap);
             if (!nb) { close(fd); return -1; }
-            buf = nb;
-            cap = ncap;
+            g_hash_buf = nb;
+            g_hash_cap = ncap;
         }
-        ssize_t got = read(fd, buf + off, cap - off);
+        ssize_t got = read(fd, g_hash_buf + off, g_hash_cap - off);
         if (got < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -557,11 +676,13 @@ int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
         off += (size_t)got;
     }
     close(fd);
-    *out_hash = zag_hash64(buf, off);
+    *out_hash = zag_hash64(g_hash_buf, off);
     if (out_size) *out_size = off;
     return 0;
 }
 #else
+void hash_file_fast_release(void) {}
+
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
@@ -594,6 +715,15 @@ int file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (f) { fclose(f); return 1; }
     return 0;
+}
+
+uint64_t file_size_bytes(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long n = ftell(f);
+    fclose(f);
+    return n > 0 ? (uint64_t)n : 0;
 }
 
 int dir_exists(const char *path) {

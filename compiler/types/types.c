@@ -67,25 +67,55 @@ Type *ty_struct(Arena *arena, StructDecl *sdecl) {
     return sdecl->sema_type;
 }
 
+/* Called once per type annotation, i.e. on a very hot parser path. Dispatching
+ * on the first character and length first turns the chain of fifteen strcmp
+ * calls (one of the larger items in cold-check profiles) into a switch. */
 Type *type_from_name(Arena *arena, const char *name) {
-    if (!name || !name[0]) return NULL;
-    if (!strcmp(name, "void")) return ty_void();
-    if (!strcmp(name, "bool")) return ty_bool();
-    if (!strcmp(name, "i8")) return ty_i8();
-    if (!strcmp(name, "i16")) return ty_i16();
-    if (!strcmp(name, "i32")) return ty_i32();
-    if (!strcmp(name, "i64")) return ty_i64();
-    if (!strcmp(name, "u8")) return ty_u8();
-    if (!strcmp(name, "u16")) return ty_u16();
-    if (!strcmp(name, "u32")) return ty_u32();
-    if (!strcmp(name, "u64")) return ty_u64();
-    if (!strcmp(name, "isize")) return ty_isize();
-    if (!strcmp(name, "usize")) return ty_usize();
-    if (!strcmp(name, "f32")) return ty_f32();
-    if (!strcmp(name, "f64")) return ty_f64();
-    if (!strcmp(name, "str")) return ty_str();
     (void)arena;
-    return NULL;
+    if (!name || !name[0]) return NULL;
+    switch (name[0]) {
+    case 'v':
+        return (name[1] == 'o' && name[2] == 'i' && name[3] == 'd' && !name[4]) ? ty_void() : NULL;
+    case 'b':
+        return (name[1] == 'o' && name[2] == 'o' && name[3] == 'l' && !name[4]) ? ty_bool() : NULL;
+    case 's':
+        return (name[1] == 't' && name[2] == 'r' && !name[3]) ? ty_str() : NULL;
+    case 'i':
+        switch (name[1]) {
+        case 0: return NULL;
+        case '8': return !name[2] ? ty_i8() : NULL;
+        case '1':
+            return (name[2] == '6' && !name[3]) ? ty_i16() : NULL;
+        case '3':
+            return (name[2] == '2' && !name[3]) ? ty_i32() : NULL;
+        case '6':
+            return (name[2] == '4' && !name[3]) ? ty_i64() : NULL;
+        case 's':
+            return (name[2] == 'i' && name[3] == 'z' && name[4] == 'e' && !name[5]) ? ty_isize() : NULL;
+        default: return NULL;
+        }
+    case 'u':
+        switch (name[1]) {
+        case 0: return NULL;
+        case '8': return !name[2] ? ty_u8() : NULL;
+        case '1':
+            if (name[2] == '6' && !name[3]) return ty_u16();
+            return NULL;
+        case '3':
+            return (name[2] == '2' && !name[3]) ? ty_u32() : NULL;
+        case '6':
+            return (name[2] == '4' && !name[3]) ? ty_u64() : NULL;
+        case 's':
+            return (name[2] == 'i' && name[3] == 'z' && name[4] == 'e' && !name[5]) ? ty_usize() : NULL;
+        default: return NULL;
+        }
+    case 'f':
+        if (name[1] == '3') return (name[2] == '2' && !name[3]) ? ty_f32() : NULL;
+        if (name[1] == '6') return (name[2] == '4' && !name[3]) ? ty_f64() : NULL;
+        return NULL;
+    default:
+        return NULL;
+    }
 }
 
 bool type_eq(const Type *a, const Type *b) {

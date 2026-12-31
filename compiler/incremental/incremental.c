@@ -120,6 +120,7 @@ typedef struct Inc {
     size_t nmods;
     size_t mods_cap;
     bool failed;
+    bool timing;            /* a caller asked for stats or timings */
     const char *fail_reason;
     CheckOutcome *out;
     const char *root_dir;
@@ -183,8 +184,14 @@ static Program *parse_source(Inc *in, const char *path, const char *modname,
     /* Tokens are temporary: lex into a private arena and free it after the
      * AST has copied everything it keeps (identifiers are interned). */
     Arena *ta = arena_create();
+    double t0 = in->timing ? now_ms() : 0.0;
     TokList *toks = lex_source(ta, path, src, len, in->diag);
+    double t1 = in->timing ? now_ms() : 0.0;
     Program *prog = parse_tokens(in->arena, toks, path, modname, in->diag);
+    if (in->timing) {
+        in->out->lex_ms += t1 - t0;
+        in->out->parse_ms += now_ms() - t1;
+    }
     arena_destroy(ta);
     return prog;
 }
@@ -341,9 +348,17 @@ static void mv_run(MvWorker *w) {
 }
 
 #if defined(_WIN32)
-static DWORD WINAPI mv_thread(LPVOID arg) { mv_run((MvWorker *)arg); return 0; }
+static DWORD WINAPI mv_thread(LPVOID arg) {
+    mv_run((MvWorker *)arg);
+    hash_file_fast_release();
+    return 0;
+}
 #else
-static void *mv_thread(void *arg) { mv_run((MvWorker *)arg); return NULL; }
+static void *mv_thread(void *arg) {
+    mv_run((MvWorker *)arg);
+    hash_file_fast_release();
+    return NULL;
+}
 #endif
 
 typedef struct MvResult { bool all_match; uint64_t bytes; } MvResult;
@@ -560,7 +575,9 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     m->parsed = true;
     m->prog = prog;
     in->out->stats.parsed++;
+    double t_mod = in->timing ? now_ms() : 0.0;
     Module *mod = make_module(in, prog, name, path, is_root);
+    if (in->timing) in->out->module_ms += now_ms() - t_mod;
     m->mod = mod;
     m->imports = mod->imports;
     m->nimports = mod->nimports;
@@ -602,7 +619,9 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
         sem_resolve_module(in->sem, mod);
     }
 
+    double t_hash = in->timing ? now_ms() : 0.0;
     cache_interface_hashes(in->arena, mod, &m->iface_bytes_hash, &m->iface_hash);
+    if (in->timing) in->out->module_ms += now_ms() - t_hash;
     m->interface_ok = true;
     m->body_valid = false;
     in->out->stats.body_misses++;
@@ -898,6 +917,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
     strmap_init(&in.known_hashes, arena);
     strmap_init(&in.force_parse, arena);
 
+    in.timing = opts->stats || opts->timings;
     const char *tag = incremental_cache_tag(arena, opts->ownership);
     in.tag_hash = zag_hash64(tag, strlen(tag));
     in.cache = cache_open(arena, root_file, opts->use_cache, opts->cache_dir, tag);

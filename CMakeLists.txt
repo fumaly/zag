@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-set(ZAG_VERSION "0.0.3")
+set(ZAG_VERSION "0.0.4")
 set(ZAG_PROJECT "Zag")
 
 # ---------------------------------------------------------------------------
@@ -133,6 +133,56 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# Lazy LLVM loading
+#
+# The compiler resolves the LLVM C API with dlopen on first use, so `zag
+# check`, `zag fmt` and `zag version` never map libLLVM (measured: ~8 ms of
+# startup and ~50 MB of RSS saved per run on Linux/x86-64). This needs a
+# GNU-compatible compiler for __typeof__ and a shared LLVM library; otherwise
+# the build links LLVM the ordinary way and nothing changes.
+# ---------------------------------------------------------------------------
+option(ZAG_LLVM_LAZY "Resolve the LLVM C API at runtime (shared LLVM only)" ON)
+set(ZAG_LLVM_DYNAMIC FALSE)
+if(ZAG_LLVM_LAZY AND NOT MSVC)
+    set(ZAG_LLVM_SHARED FALSE)
+    foreach(l ${ZAG_LLVM_LINK_LIBS})
+        get_filename_component(_zag_libname "${l}" NAME)
+        if(_zag_libname MATCHES "\\.(so|dylib)(\\.[0-9]+)*$" OR _zag_libname MATCHES "\\.so\\.")
+            set(ZAG_LLVM_SHARED TRUE)
+            set(ZAG_LLVM_SONAME "${_zag_libname}")
+        endif()
+    endforeach()
+    if(ZAG_LLVM_SHARED)
+        set(ZAG_LLVM_DYNAMIC TRUE)
+        # Bake in the full path first: `llvm-config` knows where it installed
+        # the library, which the bare soname does not reveal on prefixes such
+        # as Homebrew's /opt/homebrew/opt/llvm/lib.
+        if(IS_ABSOLUTE "${LLVM_LIBRARY}" AND EXISTS "${LLVM_LIBRARY}")
+            set(ZAG_LLVM_LIBPATH "${LLVM_LIBRARY}")
+        endif()
+    endif()
+endif()
+if(ZAG_LLVM_DYNAMIC)
+    # Prefer a concrete file: distributions often ship only the versioned
+    # object (libLLVM-21.so.1) with no libLLVM.so development symlink.
+    if(LLVM_LIBDIR AND IS_DIRECTORY "${LLVM_LIBDIR}")
+        file(GLOB _zag_llvm_objects
+            "${LLVM_LIBDIR}/libLLVM.so"
+            "${LLVM_LIBDIR}/libLLVM.dylib"
+            "${LLVM_LIBDIR}/libLLVM-*.so*"
+            "${LLVM_LIBDIR}/libLLVM-*.dylib")
+        if(_zag_llvm_objects)
+            list(SORT _zag_llvm_objects)
+            list(GET _zag_llvm_objects 0 _zag_llvm_first)
+            set(ZAG_LLVM_LIBPATH "${_zag_llvm_first}")
+        endif()
+    endif()
+    message(STATUS "LLVM is loaded lazily at runtime (${ZAG_LLVM_SONAME}${ZAG_LLVM_LIBPATH})")
+else()
+    message(STATUS "LLVM is linked directly")
+endif()
+
+# ---------------------------------------------------------------------------
 # Compiler executable
 # ---------------------------------------------------------------------------
 set(ZAG_COMPILER_SOURCES
@@ -151,22 +201,21 @@ set(ZAG_COMPILER_SOURCES
     compiler/incremental/incremental.c
     compiler/zir/zir.c
     compiler/llvm/backend.c
+    compiler/llvm/llvm_dyn.c
     compiler/optimizer/optimizer.c
     compiler/linker/linker.c
 )
 
-add_executable(zag ${ZAG_COMPILER_SOURCES})
-target_include_directories(zag PRIVATE compiler)
+# Only main.c is built here; everything else comes from zagcore below, so the
+# compiler sources are compiled once instead of once per target.
+add_executable(zag compiler/main.c)
+target_include_directories(zag PRIVATE compiler ${LLVM_INCLUDE_DIR})
 if(MSVC)
     target_compile_options(zag PRIVATE /W3)
     target_compile_definitions(zag PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
 else()
     target_compile_options(zag PRIVATE -Wall -Wextra)
 endif()
-target_compile_definitions(zag PRIVATE
-    ZAG_VERSION_STRING="${ZAG_VERSION}")
-target_include_directories(zag PRIVATE ${LLVM_INCLUDE_DIR})
-target_link_libraries(zag PRIVATE ${ZAG_LLVM_LINK_LIBS} Threads::Threads)
 
 # ---------------------------------------------------------------------------
 # Runtime library (C). Both a static library and the plain sources are made
@@ -199,6 +248,16 @@ set(ZAG_CORE_SOURCES ${ZAG_COMPILER_SOURCES})
 list(REMOVE_ITEM ZAG_CORE_SOURCES compiler/main.c)
 add_library(zagcore STATIC ${ZAG_CORE_SOURCES})
 target_include_directories(zagcore PUBLIC compiler ${LLVM_INCLUDE_DIR})
+if(ZAG_LLVM_DYNAMIC)
+    target_compile_definitions(zagcore PUBLIC ZAG_LLVM_DYNAMIC=1
+        ZAG_LLVM_SONAME="${ZAG_LLVM_SONAME}")
+    if(ZAG_LLVM_LIBPATH)
+        target_compile_definitions(zagcore PUBLIC ZAG_LLVM_LIBPATH="${ZAG_LLVM_LIBPATH}")
+    endif()
+    if(LLVM_LIBDIR)
+        target_compile_definitions(zagcore PUBLIC ZAG_LLVM_LIBDIR="${LLVM_LIBDIR}")
+    endif()
+endif()
 if(MSVC)
     target_compile_options(zagcore PRIVATE /W3)
     target_compile_definitions(zagcore PUBLIC _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
@@ -206,15 +265,23 @@ else()
     target_compile_options(zagcore PRIVATE -Wall -Wextra)
 endif()
 target_compile_definitions(zagcore PUBLIC ZAG_VERSION_STRING="${ZAG_VERSION}")
-target_link_libraries(zagcore PUBLIC ${ZAG_LLVM_LINK_LIBS} Threads::Threads)
+if(ZAG_LLVM_DYNAMIC)
+    target_link_libraries(zagcore PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
+else()
+    target_link_libraries(zagcore PUBLIC ${ZAG_LLVM_LINK_LIBS} Threads::Threads)
+endif()
 
-target_link_libraries(zag PRIVATE zagcore ${ZAG_LLVM_LINK_LIBS})
+target_link_libraries(zag PRIVATE zagcore)
+if(WIN32)
+    # GetProcessMemoryInfo (peak RSS reporting) lives in Psapi.dll.
+    target_link_libraries(zagcore PUBLIC psapi)
+endif()
 
 file(GLOB ZAG_UNIT_TESTS CONFIGURE_DEPENDS tests/unit/test_*.c)
 foreach(test_src ${ZAG_UNIT_TESTS})
     get_filename_component(test_name ${test_src} NAME_WE)
     add_executable(${test_name} ${test_src})
-    target_link_libraries(${test_name} PRIVATE zagcore ${ZAG_LLVM_LINK_LIBS})
+    target_link_libraries(${test_name} PRIVATE zagcore)
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
 

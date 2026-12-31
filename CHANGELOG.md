@@ -4,6 +4,92 @@ All notable changes to the Zag language and compiler are documented here.
 Zag uses a sequential three-component version scheme (v0.0.1, v0.0.2, ...);
 the final component increments every release and the scheme never jumps.
 
+## v0.0.4 — 2026-12-31
+
+Performance and memory release. The compiler stays C11 and keeps the LLVM C
+API backend; the v0.0.3 language surface, diagnostics and CLI are unchanged, so
+every v0.0.1-v0.0.3 program checks and builds without edits.
+
+Headline: on the 1 M-line synthetic project a cold `zag check` went from
+0.91 s / 438 MB to 0.69 s / 289 MB, and a warm no-op check from 33 ms /
+49 MB to 19 ms / 12 MB. LLVM is now loaded on first use instead of at process
+start, which removes ~38 MB of resident memory and ~13 ms from every command
+that does not generate code (`version`, `check`, `fmt`, `emit-zir`).
+
+### Compiler memory
+
+- Expression nodes are 64 bytes instead of 128 and statements 64 instead of
+  80: the union payload was folded into the node, the `for` loop location moved
+  into the existing symbol slot, and the duplicated `Expr.type`/`Expr.sym`
+  fields collapsed into one resolved-symbol field.
+- Tokens are 48 bytes instead of 72: literals share one `uint64` value slot
+  with its own length instead of a `char*` per literal, and punctuation no
+  longer copies its source text.
+- The lexer produces tokens that *point into* the source buffer instead of
+  copying every identifier, keyword and literal into the arena.
+- The parser has separate declaration and body arenas and exposes
+  `parse_tokens_with_body_arena()`, so a module's statement/expression arena
+  can be released once its body has been checked.
+- The parser pre-sizes the token list from the source length, so a large
+  module no longer reallocates and copies it a dozen times.
+- LLVM is loaded with `dlopen`/`dlsym` on first use (`compiler/llvm/llvm_dyn.c`,
+  115 entry points via an X-macro) and the process exits without ever mapping
+  it for check-only commands. The path `llvm-config` reported is tried before
+  the bare soname, so Homebrew and other non-standard prefixes resolve
+  without `DYLD_LIBRARY_PATH`; `ZAG_LLVM_LIB` overrides both.
+
+### Compiler speed
+
+- `zag check` on 1 M lines: 0.91 s → 0.69 s cold (-24 %), 33 ms → 19 ms warm
+  (-43 %). On 3.6 M lines: 3.72 s → 2.77 s cold (-26 %), cache write phase
+  884 ms → 477 ms.
+- Cache entries are written with one `open`/`write`/`close` instead of
+  `fopen`/`fwrite`/`fclose` + `rename`; entries are self-validating, so a torn
+  write is detected on read and recomputed (the manifest keeps its atomic
+  rename). The cache directory is created once per run instead of once per
+  module.
+- Lexer: 256-entry character classification table, inlined identifier/digit
+  scanning, and a hand-written number parser replacing `strtoull` and a
+  temporary string buffer.
+- Owned-variable bookkeeping in the ownership pass clears only the variables
+  actually borrowed in a statement instead of walking every scope.
+- Type names (`i32`, `f64`, ...) resolve through a first-byte switch instead of
+  a chain of fifteen `strcmp` calls.
+
+### Profiling
+
+- `zag build --stats` / `--timings` / `--profile` print a per-stage table
+  (lex, parse, resolve, zir, llvm ir, llvm opt, object emit, link), peak RSS,
+  arena bytes, chunk and allocation counts, and the executable size.
+- `zag check --stats` reports peak RSS and arena usage next to the cache
+  counters and phase timings, and splits the load phase into `lex`, `parse`
+  and `module` so the front end can be read stage by stage.
+
+### Fixed
+
+- Windows and macOS builds: the lazy loader no longer defines its stubs twice
+  (the header already provides them), `--stats` reports the executable size
+  without POSIX `struct stat`, peak RSS uses `mach_task_basic_info` on macOS
+  (`_POSIX_C_SOURCE` hides `ru_maxrss`), and `psapi` is linked on Windows.
+- The lazy loader finds LLVM where distributions put it: the object CMake
+  discovered is tried first, then versioned names, then a scan of the
+  configured LLVM libdir for `libLLVM-<version>.so*` / `libLLVM.dylib`.
+
+- LeakSanitizer found two leaks that the arena model did not cover: the
+  per-function semantic scratch arena (`Sem.scratch`) was never released, and
+  each hashing worker's thread-local 64 KB file buffer stayed allocated after
+  the worker exited. Both are freed now; the whole test suite runs clean under
+  `ASan`+`UBSan` with `detect_leaks=1`, as do `check --clear-cache`,
+  `check` and `build` on a 100k-line project.
+- Lexer number scanning skipped the first digit of a literal that started a
+  token, so `123` lexed as `23`. Caught by the unit tests, fixed, covered by
+  `tests/unit/test_lexer.c`.
+
+### Unchanged
+
+- Language surface, diagnostics, cache format and CLI flags are compatible with
+  v0.0.3. The cache tag includes the version, so v0.0.3 caches are misses.
+
 ## v0.0.3 — 2026-12-30
 
 Performance and clean-up release. The compiler stays C11 and keeps the LLVM C
@@ -38,6 +124,9 @@ v0.0.2 tests still pass.
   directory (`$XDG_CACHE_HOME/zag/rt`), keyed by runtime sources, C driver and
   compiler version. `zag build` of hello world: 217 ms → 45 ms.
 - The linker driver runs from an argument vector instead of a shell string.
+- The compiler sources are compiled once instead of twice: `zag` builds only
+  `main.c` and links `zagcore`, which the unit tests use. Clean build of the
+  compiler: 3.65 s -> 2.12 s on 4 cores.
 - Runtime string concatenation lost its out-parameter: `zag_str_concat` returns
   `{ptr, len}`, so the append loop no longer keeps a spill slot.
 - Runtime helpers carry `nounwind`, `nocapture` and `noreturn` attributes.

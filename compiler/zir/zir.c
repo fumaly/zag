@@ -213,9 +213,9 @@ static ZVal *gen_binop(ZGen *g, Expr *e) {
     v->def->binop = op;
     v->def->a = l;
     v->def->b = r;
-    if (e->append_owned && e->u.binary.l->kind == EX_IDENT && e->u.binary.l->sym) {
+    if (e->append_owned && e->u.binary.l->kind == EX_IDENT && e->u.binary.l->s.sym) {
         v->def->append_owned = true;
-        v->def->owned_local = e->u.binary.l->sym->zlocal;
+        v->def->owned_local = e->u.binary.l->s.sym->zlocal;
         if (v->def->owned_local) v->def->owned_local->track_owned = true;
     }
     /* str concatenation is a BINOP on str; the backend lowers it to a
@@ -255,13 +255,13 @@ static ZVal *gen_call(ZGen *g, Expr *e) {
         v->def->builtin = e->builtin;
         if (e->builtin == BI_FREE && e->u.call.nargs == 1 &&
             e->u.call.args[0] && e->u.call.args[0]->kind == EX_IDENT &&
-            e->u.call.args[0]->sym && e->u.call.args[0]->sym->zlocal) {
-            ZLocal *l = e->u.call.args[0]->sym->zlocal;
+            e->u.call.args[0]->s.sym && e->u.call.args[0]->s.sym->zlocal) {
+            ZLocal *l = e->u.call.args[0]->s.sym->zlocal;
             if (type_is_str(l->ty)) emit_own_set(g, l, false, e->loc);
         }
-        v->def->alloc_elem = e->alloc_elem;
+        v->def->alloc_elem = e->s.elemtype;
     } else {
-        v->def->callee = e->fn;
+        v->def->callee = e->s.fn;
     }
     v->def->args = argvals;
     return v;
@@ -329,7 +329,7 @@ static ZVal *gen_expr(ZGen *g, Expr *e) {
         return v;
     }
     case EX_IDENT: {
-        ZLocal *l = e->sym ? e->sym->zlocal : NULL;
+        ZLocal *l = e->s.sym ? e->s.sym->zlocal : NULL;
         if (!l) return NULL;
         ZVal *addr = emit_v(g, ZI_LOCALADDR, ty_ptr(g->arena, l->ty, e->is_mut_lvalue), e->loc);
         addr->def->local = l;
@@ -386,7 +386,7 @@ static ZVal *gen_expr(ZGen *g, Expr *e) {
         return v;
     }
     case EX_STRUCT_LIT: {
-        StructDecl *sd = e->sdecl;
+        StructDecl *sd = e->s.sdecl;
         /* field values are generated BEFORE the MAKEAGG instruction so the
          * operands precede their use */
         ZVal **fieldvals = (ZVal **)arena_calloc(g->arena, sd->nfields * sizeof(ZVal *));
@@ -403,12 +403,12 @@ static ZVal *gen_expr(ZGen *g, Expr *e) {
         return agg;
     }
     case EX_ARR_LIT: {
-        if (e->u.arrlit.repeat) {
+        if (e->repeat) {
             /* repeat literal: one value, repeated N times */
             ZVal *ev = gen_expr(g, e->u.arrlit.elems[0]);
             ZVal *agg = emit_v(g, ZI_MAKEAGG, e->type, e->loc);
             ptrlist_init(&agg->def->vals, g->arena);
-            for (size_t i = 0; i < e->u.arrlit.rep_count; i++)
+            for (size_t i = 0; i < e->u.arrlit.nelems; i++)
                 ptrlist_push(&agg->def->vals, ev);
             return agg;
         }
@@ -454,7 +454,7 @@ static ZVal *gen_lvalue_addr(ZGen *g, Expr *e) {
     if (!e) return NULL;
     switch (e->kind) {
     case EX_IDENT: {
-        ZLocal *l = e->sym ? e->sym->zlocal : NULL;
+        ZLocal *l = e->s.sym ? e->s.sym->zlocal : NULL;
         if (!l) return NULL;
         ZVal *addr = emit_v(g, ZI_LOCALADDR, ty_ptr(g->arena, l->ty, e->is_mut_lvalue), e->loc);
         addr->def->local = l;
@@ -695,8 +695,8 @@ static void gen_assign(ZGen *g, Stmt *st) {
     ZVal *val = gen_expr(g, st->u.assign.value);
     if (addr && val)
         gen_store_addr(g, addr, val, st->loc);
-    if (st->u.assign.target->kind == EX_IDENT && st->u.assign.target->sym) {
-        ZLocal *l = st->u.assign.target->sym->zlocal;
+    if (st->u.assign.target->kind == EX_IDENT && st->u.assign.target->s.sym) {
+        ZLocal *l = st->u.assign.target->s.sym->zlocal;
         if (l && type_is_str(l->ty)) {
             if (val && val->def && val->def->append_owned) l->track_owned = true;
             emit_own_set(g, l, st->u.assign.value->owns_value, st->loc);
@@ -718,14 +718,14 @@ static void gen_compound(ZGen *g, Stmt *st) {
         concat->b = rhs;
         concat->append_owned = st->u.compound.append_owned;
         if (concat->append_owned && st->u.compound.target->kind == EX_IDENT &&
-            st->u.compound.target->sym) {
-            concat->owned_local = st->u.compound.target->sym->zlocal;
+            st->u.compound.target->s.sym) {
+            concat->owned_local = st->u.compound.target->s.sym->zlocal;
             if (concat->owned_local) concat->owned_local->track_owned = true;
         }
         concat->result = val_new(g, ty_str(), concat);
         gen_store_addr(g, addr, concat->result, st->loc);
-        if (st->u.compound.target->kind == EX_IDENT && st->u.compound.target->sym) {
-            ZLocal *l = st->u.compound.target->sym->zlocal;
+        if (st->u.compound.target->kind == EX_IDENT && st->u.compound.target->s.sym) {
+            ZLocal *l = st->u.compound.target->s.sym->zlocal;
             if (l && type_is_str(l->ty)) {
                 l->track_owned = true;
                 emit_own_set(g, l, true, st->loc);

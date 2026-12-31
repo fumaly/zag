@@ -75,6 +75,53 @@ char *arena_concat4(Arena *a, const char *s1, const char *s2, const char *s3,
 char *arena_intern(Arena *a, const char *s, size_t n);
 
 /* ------------------------------------------------------------------ */
+/* Performance counters (opt-in reporting)                              */
+/* ------------------------------------------------------------------ */
+
+/* Stage timers and allocation counters. They are cheap (one clock read per
+ * stage, one increment per arena allocation) and are only *printed* when the
+ * user asks for --stats/--timings/--profile, so normal output stays clean. */
+typedef enum {
+    ZP_LEX = 0,
+    ZP_PARSE,
+    ZP_RESOLVE,
+    ZP_SEM,
+    ZP_ZIR,
+    ZP_LLVM_IR,
+    ZP_LLVM_OPT,
+    ZP_LLVM_EMIT,
+    ZP_LINK,
+    ZP_HASH,
+    ZP_CACHE_READ,
+    ZP_CACHE_WRITE,
+    ZP_RUNTIME_BUILD,
+    ZP_COUNT
+} ZagStage;
+
+typedef struct ZagPerf {
+    double stage_ms[ZP_COUNT];
+    uint64_t allocs;        /* arena_alloc calls */
+    uint64_t alloc_bytes;   /* bytes handed out by arenas */
+    uint64_t chunks;        /* arena chunks allocated (malloc calls) */
+    uint64_t arenas;        /* arena_create calls */
+    uint64_t checks;        /* modules whose body was checked */
+    uint64_t cached_modules;/* modules restored from the cache */
+    double start_ms;
+} ZagPerf;
+
+extern ZagPerf zag_perf;
+
+void zag_perf_reset(void);
+double zag_perf_now_ms(void);
+/* Adds `ms` to a stage. */
+void zag_perf_add(ZagStage s, double ms);
+/* Peak resident set size of this process in kilobytes (0 if unknown). */
+long zag_rss_peak_kb(void);
+/* Current resident set size in kilobytes (0 if unknown). */
+long zag_rss_kb(void);
+const char *zag_stage_name(ZagStage s);
+
+/* ------------------------------------------------------------------ */
 /* Hashing                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -193,8 +240,14 @@ void *ptrlist_pop(PtrList *l);
 int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *out_len);
 /* Reads and hashes a file without retaining its contents (thread-safe). */
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size);
+/* Releases the calling thread's reusable hashing buffer. Call it from a
+ * hashing worker before it exits so the buffer does not outlive the work. */
+void hash_file_fast_release(void);
 int write_entire_file(const char *path, const char *data, size_t len);
 int file_exists(const char *path);
+/* Size of a regular file in bytes, 0 when it cannot be read. Portable:
+ * fopen/fseek/ftell only, no POSIX stat. */
+uint64_t file_size_bytes(const char *path);
 int dir_exists(const char *path);
 int mkdir_p(const char *path);
 /* Recursively deletes a file or directory. Best effort; ignores ENOENT. */

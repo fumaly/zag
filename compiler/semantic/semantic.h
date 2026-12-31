@@ -49,6 +49,7 @@ typedef struct Sem {
     bool needs_main;          /* set by driver: entry-point checking */
     bool ownership;           /* enable ownership/borrow checking */
     bool in_free;             /* resolving the argument of free() */
+    PtrList borrowed;         /* VarSym* whose borrow flags are set */
     bool in_defer;            /* checking a deferred statement */
     bool in_assign_target;    /* resolving an assignment target */
 } Sem;

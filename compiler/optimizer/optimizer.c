@@ -5,6 +5,8 @@
 #include <llvm-c/Transforms/PassBuilder.h>
 #include <llvm-c/Error.h>
 
+#include "../llvm/llvm_dyn.h"
+
 const char *optimizer_pass_string(int level) {
     switch (level) {
     case 0: return NULL;
@@ -15,7 +17,11 @@ const char *optimizer_pass_string(int level) {
 }
 
 int optimizer_run(LLVMModuleRef mod, LLVMTargetMachineRef tm, int level, Diag *diag) {
-    if (level <= 0) return 0;   /* -O0: no optimization passes */
+    if (level <= 0) return 0;
+    if (zag_llvm_ensure() != 0) {
+        diag_error(diag, loc_make(NULL, 0, 0), "%s", zag_llvm_error());
+        return 1;
+    }   /* -O0: no optimization passes */
     const char *passes = optimizer_pass_string(level);
     if (!passes) return 0;
 
