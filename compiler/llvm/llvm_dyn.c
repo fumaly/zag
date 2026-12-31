@@ -36,6 +36,9 @@ static char g_error[1024];
 static char g_path[1024];
 
 static const char *const CANDIDATES[] = {
+#ifdef ZAG_LLVM_LIBPATH
+    ZAG_LLVM_LIBPATH,
+#endif
 #ifdef ZAG_LLVM_SONAME
     ZAG_LLVM_SONAME,
 #endif

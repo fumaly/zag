@@ -34,7 +34,9 @@ that does not generate code (`version`, `check`, `fmt`, `emit-zir`).
   module no longer reallocates and copies it a dozen times.
 - LLVM is loaded with `dlopen`/`dlsym` on first use (`compiler/llvm/llvm_dyn.c`,
   115 entry points via an X-macro) and the process exits without ever mapping
-  it for check-only commands.
+  it for check-only commands. The path `llvm-config` reported is tried before
+  the bare soname, so Homebrew and other non-standard prefixes resolve
+  without `DYLD_LIBRARY_PATH`; `ZAG_LLVM_LIB` overrides both.
 
 ### Compiler speed
 
