@@ -21,7 +21,9 @@ def timed_rss(zag, cwd, args):
     p = subprocess.Popen([zag] + args, cwd=cwd, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
     _, status, ru = os.wait4(p.pid, 0)
-    return (time.perf_counter() - start) * 1000.0, ru.ru_maxrss // 1024, status
+    # Linux reports ru_maxrss in KiB; macOS reports bytes.
+    rss_kb = ru.ru_maxrss // 1024 if sys.platform == "darwin" else ru.ru_maxrss
+    return (time.perf_counter() - start) * 1000.0, rss_kb // 1024, status
 
 
 def main():
