@@ -11,10 +11,10 @@ API backend; the v0.0.3 language surface, diagnostics and CLI are unchanged, so
 every v0.0.1-v0.0.3 program checks and builds without edits.
 
 Headline: on the 1 M-line synthetic project a cold `zag check` went from
-0.90 s / 438 MB to 0.65 s / 296 MB, and a warm no-op check from 30 ms /
-51.5 MB to 10 ms / 2.9 MB. LLVM is now loaded on first use instead of at
-process start, which removes ~50 MB and ~8 ms from every command that does not
-generate code (`version`, `check`, `fmt`, `emit-zir`).
+0.91 s / 438 MB to 0.69 s / 289 MB, and a warm no-op check from 33 ms /
+49 MB to 19 ms / 12 MB. LLVM is now loaded on first use instead of at process
+start, which removes ~38 MB of resident memory and ~13 ms from every command
+that does not generate code (`version`, `check`, `fmt`, `emit-zir`).
 
 ### Compiler memory
 
@@ -38,8 +38,9 @@ generate code (`version`, `check`, `fmt`, `emit-zir`).
 
 ### Compiler speed
 
-- `zag check` on 1 M lines: 0.90 s → 0.65 s cold (-28 %), 30 ms → 10 ms warm
-  (-67 %). Cache write phase: 197 ms → 116 ms.
+- `zag check` on 1 M lines: 0.91 s → 0.69 s cold (-24 %), 33 ms → 19 ms warm
+  (-43 %). On 3.6 M lines: 3.72 s → 2.77 s cold (-26 %), cache write phase
+  884 ms → 477 ms.
 - Cache entries are written with one `open`/`write`/`close` instead of
   `fopen`/`fwrite`/`fclose` + `rename`; entries are self-validating, so a torn
   write is detected on read and recomputed (the manifest keeps its atomic

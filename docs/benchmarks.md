@@ -85,16 +85,19 @@ Times in milliseconds, memory in MiB.
 
 | Project | Files | Cold | Cold RSS | Warm no-op | Warm RSS | Body edit |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1k lines | 2 | 1.4 | 12 | 1.0 | 12 | 1.0 |
-| 10k lines | 27 | 6.8 | 12 | 1.2 | 12 | 1.2 |
-| 100k lines | 276 | 65.6 | 29 | 4.2 | 12 | 4.0 |
-| 1M lines | 2,762 | 669.2 | 289 | 19.2 | 12 | 22.5 |
-| 3.6M lines | 11,215 | 2791.5 | 1167 | 75.9 | 12 | 87.7 |
-| 3.6M lines (wide) | 2,253 | 2036.3 | 1137 | 18.9 | 13 | 20.9 |
+| 1k lines | 2 | 1.5 | 12 | 1.0 | 12 | 1.0 |
+| 10k lines | 27 | 7.2 | 12 | 1.2 | 12 | 1.2 |
+| 100k lines | 276 | 67.6 | 29 | 2.8 | 12 | 3.8 |
+| 1M lines | 2,762 | 685.3 | 289 | 19.0 | 12 | 19.2 |
+| 3.6M lines | 11,215 | 2771.3 | 1167 | 75.3 | 12 | 75.6 |
+| 3.6M lines (wide) | 2,253 | 2034.6 | 1137 | 18.9 | 13 | 18.8 |
 
-Versus v0.0.3 on the same machine and scripts: cold checks are 1.6-10x faster
-(the small cases gain the most because process startup dominated them), peak
-memory is 26-76 % lower, and warm no-op checks are 10-67 % faster.
+Measured from a clean checkout of the v0.0.4 branch with a release build.
+Versus v0.0.3 on the same machine and scripts: cold checks are 21-34 % faster
+above 100k lines and 10x faster on the 1k project (where process startup
+dominated), peak memory is 27-34 % lower, and warm no-op checks are 17-93 %
+faster. Run-to-run variation is about ±3 % on the cold numbers and ±5 % on the
+warm ones; every figure is the minimum of three runs.
 
 ### v0.0.3
 
@@ -124,7 +127,7 @@ What changed in v0.0.4:
   This is worth ~13 ms and ~38 MiB on every `zag check`, `zag version`,
   `zag fmt` and `zag emit-zir` (warm RSS 50 MiB → 12 MiB, small cold checks
   15 ms → 1.4 ms).
-- **Cold checking**: 18-36 % faster and 27 % smaller at 1M and 3.6M lines. The
+- **Cold checking**: 21-34 % faster and 27-34 % smaller above 100k lines. The
   AST is half the size (expressions 128 → 64 bytes, statements 80 → 64,
   tokens 72 → 48), the lexer no longer copies identifier text, and the cache
   write phase dropped 42 % by writing entries with one `open`/`write`/`close`

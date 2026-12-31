@@ -128,10 +128,10 @@ Incremental checking, synthetic module chains (v0.0.4):
 
 | Project | Cold check | Warm no-op | Body edit |
 | --- | --- | --- | --- |
-| 100k lines | 66 ms | 4 ms | 4 ms |
-| 1M lines | 669 ms | 19 ms | 22 ms |
-| 3.6M lines | 2.79 s | 76 ms | 88 ms |
-| 3.6M lines, wider modules | 2.04 s | 19 ms | 21 ms |
+| 100k lines | 68 ms | 3 ms | 4 ms |
+| 1M lines | 685 ms | 19 ms | 19 ms |
+| 3.6M lines | 2.77 s | 75 ms | 76 ms |
+| 3.6M lines, wider modules | 2.03 s | 19 ms | 19 ms |
 
 Runtime, compared with equivalent C programs at `-O2` (median of 5, ms):
 integer loops 43 vs 51, float loops 37 vs 37, calls 2 vs 2, array walks 13 vs 13,
