@@ -8,10 +8,107 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
+#include <psapi.h>
 #define mkdir(path, mode) _mkdir(path)
 #else
 #include <dirent.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 #endif
+
+/* ------------------------------------------------------------------ */
+/* Performance counters                                                 */
+/* ------------------------------------------------------------------ */
+
+ZagPerf zag_perf;
+
+void zag_perf_reset(void) {
+    memset(&zag_perf, 0, sizeof zag_perf);
+    zag_perf.start_ms = 0;
+}
+
+double zag_perf_now_ms(void) {
+#if defined(_WIN32)
+    static LARGE_INTEGER freq;
+    static int have_freq = 0;
+    LARGE_INTEGER now;
+    if (!have_freq) {
+        QueryPerformanceFrequency(&freq);
+        have_freq = 1;
+    }
+    QueryPerformanceCounter(&now);
+    return (double)now.QuadPart * 1000.0 / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
+}
+
+void zag_perf_add(ZagStage s, double ms) {
+    if ((int)s >= 0 && s < ZP_COUNT) zag_perf.stage_ms[s] += ms;
+}
+
+long zag_rss_kb(void) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+        return (long)(pmc.WorkingSetSize / 1024);
+    return 0;
+#elif defined(__linux__)
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long total = 0, resident = 0;
+    int n = fscanf(f, "%lu %lu", &total, &resident);
+    fclose(f);
+    if (n != 2) return 0;
+    long page = (long)(sysconf(_SC_PAGESIZE) / 1024);
+    return (long)resident * (page ? page : 4);
+#elif defined(__APPLE__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)(ru.ru_maxrss / 1024);
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+long zag_rss_peak_kb(void) {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc))
+        return (long)(pmc.PeakWorkingSetSize / 1024);
+    return 0;
+#elif defined(__APPLE__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)(ru.ru_maxrss / 1024);
+    return 0;
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)ru.ru_maxrss;  /* already KiB */
+    return 0;
+#endif
+}
+
+const char *zag_stage_name(ZagStage s) {
+    switch (s) {
+    case ZP_LEX: return "lex";
+    case ZP_PARSE: return "parse";
+    case ZP_RESOLVE: return "resolve";
+    case ZP_SEM: return "check bodies";
+    case ZP_ZIR: return "zir";
+    case ZP_LLVM_IR: return "llvm ir";
+    case ZP_LLVM_OPT: return "llvm opt";
+    case ZP_LLVM_EMIT: return "object emit";
+    case ZP_LINK: return "link";
+    case ZP_HASH: return "hash";
+    case ZP_CACHE_READ: return "cache read";
+    case ZP_CACHE_WRITE: return "cache write";
+    case ZP_RUNTIME_BUILD: return "runtime build";
+    default: return "?";
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /* Arena                                                                */
@@ -38,10 +135,12 @@ static ArenaChunk *chunk_new(size_t want) {
     c->next = NULL;
     c->used = 0;
     c->cap = want;
+    zag_perf.chunks++;
     return c;
 }
 
 Arena *arena_create(void) {
+    zag_perf.arenas++;
     Arena *a = (Arena *)calloc(1, sizeof(Arena));
     if (!a) {
         fprintf(stderr, "zag: out of memory\n");
@@ -111,6 +210,8 @@ void *arena_alloc(Arena *a, size_t n) {
     void *p = chunk_data(c) + c->used;
     c->used += n;
     a->total += n;
+    zag_perf.allocs++;
+    zag_perf.alloc_bytes += n;
     return p;
 }
 

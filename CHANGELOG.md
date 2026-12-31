@@ -4,6 +4,74 @@ All notable changes to the Zag language and compiler are documented here.
 Zag uses a sequential three-component version scheme (v0.0.1, v0.0.2, ...);
 the final component increments every release and the scheme never jumps.
 
+## v0.0.4 — 2026-12-31
+
+Performance and memory release. The compiler stays C11 and keeps the LLVM C
+API backend; the v0.0.3 language surface, diagnostics and CLI are unchanged, so
+every v0.0.1-v0.0.3 program checks and builds without edits.
+
+Headline: on the 1 M-line synthetic project a cold `zag check` went from
+0.90 s / 438 MB to 0.65 s / 296 MB, and a warm no-op check from 30 ms /
+51.5 MB to 10 ms / 2.9 MB. LLVM is now loaded on first use instead of at
+process start, which removes ~50 MB and ~8 ms from every command that does not
+generate code (`version`, `check`, `fmt`, `emit-zir`).
+
+### Compiler memory
+
+- Expression nodes are 64 bytes instead of 128 and statements 64 instead of
+  80: the union payload was folded into the node, the `for` loop location moved
+  into the existing symbol slot, and the duplicated `Expr.type`/`Expr.sym`
+  fields collapsed into one resolved-symbol field.
+- Tokens are 48 bytes instead of 72: literals share one `uint64` value slot
+  with its own length instead of a `char*` per literal, and punctuation no
+  longer copies its source text.
+- The lexer produces tokens that *point into* the source buffer instead of
+  copying every identifier, keyword and literal into the arena.
+- The parser has separate declaration and body arenas and exposes
+  `parse_tokens_with_body_arena()`, so a module's statement/expression arena
+  can be released once its body has been checked.
+- The parser pre-sizes the token list from the source length, so a large
+  module no longer reallocates and copies it a dozen times.
+- LLVM is loaded with `dlopen`/`dlsym` on first use (`compiler/llvm/llvm_dyn.c`,
+  115 entry points via an X-macro) and the process exits without ever mapping
+  it for check-only commands.
+
+### Compiler speed
+
+- `zag check` on 1 M lines: 0.90 s → 0.65 s cold (-28 %), 30 ms → 10 ms warm
+  (-67 %). Cache write phase: 197 ms → 116 ms.
+- Cache entries are written with one `open`/`write`/`close` instead of
+  `fopen`/`fwrite`/`fclose` + `rename`; entries are self-validating, so a torn
+  write is detected on read and recomputed (the manifest keeps its atomic
+  rename). The cache directory is created once per run instead of once per
+  module.
+- Lexer: 256-entry character classification table, inlined identifier/digit
+  scanning, and a hand-written number parser replacing `strtoull` and a
+  temporary string buffer.
+- Owned-variable bookkeeping in the ownership pass clears only the variables
+  actually borrowed in a statement instead of walking every scope.
+- Type names (`i32`, `f64`, ...) resolve through a first-byte switch instead of
+  a chain of fifteen `strcmp` calls.
+
+### Profiling
+
+- `zag build --stats` / `--timings` / `--profile` print a per-stage table
+  (lex, parse, resolve, zir, llvm ir, llvm opt, object emit, link), peak RSS,
+  arena bytes, chunk and allocation counts, and the executable size.
+- `zag check --stats` reports peak RSS and arena usage next to the cache
+  counters and phase timings.
+
+### Fixed
+
+- Lexer number scanning skipped the first digit of a literal that started a
+  token, so `123` lexed as `23`. Caught by the unit tests, fixed, covered by
+  `tests/unit/test_lexer.c`.
+
+### Unchanged
+
+- Language surface, diagnostics, cache format and CLI flags are compatible with
+  v0.0.3. The cache tag includes the version, so v0.0.3 caches are misses.
+
 ## v0.0.3 — 2026-12-30
 
 Performance and clean-up release. The compiler stays C11 and keeps the LLVM C

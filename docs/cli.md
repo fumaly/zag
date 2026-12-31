@@ -33,6 +33,7 @@ resolved relative to it (see [modules](language/modules.md)).
 | `--out-dir <dir>` | Output directory (default: the source directory) |
 | `--emit-llvm` | Also write the `.ll` file next to the object |
 | `--emit-obj` | Keep the object file |
+| `--stats`, `--timings`, `--profile` | Print per-stage timings, peak memory and the executable size |
 
 ## Check flags
 
@@ -40,7 +41,7 @@ resolved relative to it (see [modules](language/modules.md)).
 | --- | --- |
 | `--no-cache` | Disable cache reads and writes (a cold check) |
 | `--clear-cache` | Empty the cache directory before checking |
-| `--stats` | Print cache counters and module counts |
+| `--stats` | Print cache counters, module counts and peak memory |
 | `--timings` | Print phase timings |
 | `--why` | Explain the cache decision for each module |
 | `--jobs N` | Hashing worker count (0 = automatic) |
@@ -55,7 +56,29 @@ modules: 276 loaded, 1 parsed, 274 interface hits, 0 body hits, 1 body misses
 manifest no-op hits: 0
 source bytes hashed: 1720324
 incremental: yes
+memory: peak RSS 2.9 MB, arena 12.4 MB (48 chunks, 61042 allocations)
 timings: total 17.24 ms (hash 15.90, load 0.82, body 0.10, write 0.42, fallback 0.00)
+```
+
+`arena` is the total number of bytes handed out by the compiler's arenas
+during the run, including the per-module scratch that is released again; peak
+RSS is what the process actually held.
+
+`zag build --stats` prints the stage table instead:
+
+```
+stage timings (ms):
+  lex                0.24
+  parse              0.31
+  resolve            0.28
+  zir                0.42
+  llvm ir            9.51
+  llvm opt           4.02
+  object emit        3.11
+  link              38.40
+  sum               56.29
+memory: peak RSS 41.2 MB, arena 0.4 MB (3 chunks, 2198 allocations)
+executable: /tmp/hello (18432 bytes)
 ```
 
 `fallback` is the time spent in a full recheck after the incremental path

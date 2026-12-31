@@ -22,6 +22,28 @@ All compiler memory comes from arenas that are destroyed at the end of a
 compilation, so the compiler cannot leak by construction. The one long-lived
 allocation is the standard-input buffer used by `zag fmt`.
 
+Arenas are used in three shapes:
+
+- **Persistent**: the `zag check` driver arena holds the AST, module
+  interfaces and semantic state of the whole project, because body checking
+  needs every module's declarations.
+- **Per-module scratch**: the lexer's token list and the interface-encoding
+  buffer are released as soon as the module's AST has copied what it keeps.
+- **Per-function scratch** (`Sem.scratch`): scope maps and variable lists for
+  one function body, reset for the next function and destroyed when body
+  checking finishes.
+
+Node sizes matter because a cold check keeps them all: `Expr` is 64 bytes,
+`Stmt` 64 bytes and `Token` 48 bytes, with the union payload inline and
+literals sharing one 64-bit value slot. Tokens point into the source buffer
+rather than copying text, and identifiers are interned per compilation.
+
+LLVM is not linked against the compiler binary. `compiler/llvm/llvm_dyn.c`
+opens `libLLVM` with `dlopen` the first time a symbol is needed, so a
+check-only process never maps it (about 50 MB of address space). A build with
+`-DZAG_LLVM_DYNAMIC=OFF` links LLVM into the binary directly, which is the
+fallback for platforms where the shared library cannot be found at runtime.
+
 ## Source layout
 
 | Directory | Contents |

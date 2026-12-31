@@ -4,7 +4,7 @@ An [Agent Skills](https://agentskills.io/specification) package that teaches
 coding agents to write, compile, debug and test Zag programs. Point an agent
 at [`SKILL.md`](SKILL.md); it loads the reference files only when a task needs
 them, and everything it reads describes the compiler in this repository
-(Zag v0.0.3). It is provider-neutral: plain Markdown, relative links, no
+(Zag v0.0.4). It is provider-neutral: plain Markdown, relative links, no
 vendor-specific frontmatter.
 
 ```
@@ -36,12 +36,12 @@ The checks:
 | Facts | 14 constructs the skill documents as valid compile; 11 constructs it documents as invalid are rejected |
 
 Current result: 117 checks, 0 failures, against
-`Zag v0.0.3 (LLVM 19.1.1)`.
+`Zag v0.0.4 (LLVM 19.1.1)`.
 
 ## What was tested, and how
 
 The examples and the task runs below were written from `SKILL.md` and the
-reference files only, then compiled with the v0.0.3 compiler. No compiler
+reference files only, then compiled with the v0.0.4 compiler. No compiler
 source was consulted for syntax while writing them, so a failure here is a
 documentation failure.
 

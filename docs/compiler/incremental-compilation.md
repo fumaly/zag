@@ -150,6 +150,15 @@ lookup, because a no-op never opens an entry.
   sources. This is what makes the content-hash guarantee hold; a stat-based
   fast path is not implemented.
 - **Cold memory.** A cold check keeps the AST and semantic state of the whole
-  project: about 1.6 GB at 3.6 M lines. Warm checks stay near 50 MB.
+  project: 289 MB at 1 M lines and about 1.17 GB at 3.6 M lines. Warm checks
+  stay near 12 MB. Body ASTs are parsed during the load phase and are not
+  released per module, because every module's body has to be checked before
+  the project is accepted.
+- **Cache write cost.** A cold check writes one entry per module (3,125 files
+  for 1 M lines, 515 ms including all encoding at 3.6 M lines). Entries are
+  written with a single `open`/`write`/`close` without a temporary file; each
+  entry ends with a checksum of its own bytes, so a torn write is detected on
+  read and recomputed. The manifest, which cannot be recomputed from one file,
+  keeps the atomic rename.
 - **No daemon.** Each invocation is a fresh process; the CLI one-shot path is
   the supported path.

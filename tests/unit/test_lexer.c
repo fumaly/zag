@@ -40,11 +40,11 @@ static void test_identifiers(void) {
 static void test_numbers(void) {
     TokList *t = lex_ok("42 0 0x1F 0b101 1_000 3.14 1e5");
     UT_CHECK(t->count == 8);
-    UT_CHECK(t->toks[0].kind == TOK_INT && t->toks[0].ival == 42);
-    UT_CHECK(t->toks[1].kind == TOK_INT && t->toks[1].ival == 0);
-    UT_CHECK(t->toks[2].kind == TOK_INT && t->toks[2].ival == 0x1F);
-    UT_CHECK(t->toks[3].kind == TOK_INT && t->toks[3].ival == 0b101);
-    UT_CHECK(t->toks[4].kind == TOK_INT && t->toks[4].ival == 1000);
+    UT_CHECK(t->toks[0].kind == TOK_INT && t->toks[0].v.ival == 42);
+    UT_CHECK(t->toks[1].kind == TOK_INT && t->toks[1].v.ival == 0);
+    UT_CHECK(t->toks[2].kind == TOK_INT && t->toks[2].v.ival == 0x1F);
+    UT_CHECK(t->toks[3].kind == TOK_INT && t->toks[3].v.ival == 0b101);
+    UT_CHECK(t->toks[4].kind == TOK_INT && t->toks[4].v.ival == 1000);
     UT_CHECK(t->toks[5].kind == TOK_FLOAT);
     UT_CHECK(t->toks[6].kind == TOK_FLOAT);
 }
@@ -53,16 +53,16 @@ static void test_strings(void) {
     TokList *t = lex_ok("\"hello\" \"a\\nb\" \"\\x41\\x42\" \"quote:\\\"\"");
     UT_CHECK(t->count == 5);
     UT_CHECK(t->toks[0].kind == TOK_STRING);
-    UT_CHECK(t->toks[0].str_len == 5);
-    UT_CHECK_STR(t->toks[0].str_val, "hello");
-    UT_CHECK(t->toks[1].str_len == 3);
-    UT_CHECK(t->toks[1].str_val[1] == '\n');
-    UT_CHECK_STR(t->toks[2].str_val, "AB");
-    UT_CHECK_STR(t->toks[3].str_val, "quote:\"");
+    UT_CHECK(t->toks[0].v.str.len == 5);
+    UT_CHECK_STR(t->toks[0].v.str.val, "hello");
+    UT_CHECK(t->toks[1].v.str.len == 3);
+    UT_CHECK(t->toks[1].v.str.val[1] == '\n');
+    UT_CHECK_STR(t->toks[2].v.str.val, "AB");
+    UT_CHECK_STR(t->toks[3].v.str.val, "quote:\"");
 
     /* UTF-8 content is preserved byte-exact */
     TokList *u = lex_ok("\"héllo\"");
-    UT_CHECK(u->toks[0].str_len == 6); /* h + 2-byte é + llo */
+    UT_CHECK(u->toks[0].v.str.len == 6); /* h + 2-byte é + llo */
 }
 
 static void test_operators(void) {

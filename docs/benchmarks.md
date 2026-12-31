@@ -23,15 +23,19 @@ row is reproducible: the commands are listed with each table.
 `tests/benchmarks/run.sh 2` — paired `.zag`/`.c` programs, median of 5 runs,
 milliseconds (lower is better).
 
-| Workload | C (`cc -O2`) | Zag (`-O2`) v0.0.3 | Zag (`-O2`) v0.0.2 |
+| Workload | C (`cc -O2`) | Zag (`-O2`) v0.0.4 | Zag (`-O2`) v0.0.3 |
 | --- | --- | --- | --- |
-| `int_arith` (loop of integer ops) | 51 | 43 | 44 |
-| `float_arith` (loop of f64 ops) | 37 | 37 | 37 |
+| `int_arith` (loop of integer ops) | 62 | 44 | 43 |
+| `float_arith` (loop of f64 ops) | 37 | 38 | 37 |
 | `fib` (`fib(32)`, recursion) | 5 | 7 | 7 |
 | `calls` (200M trivial calls) | 2 | 2 | 2 |
-| `arrays` (fixed array walk, bounds checks) | 13 | 13 | 13 |
-| `strings` (100k in-place appends) | 2 | 3 | 4 |
+| `arrays` (fixed array walk, bounds checks) | 12 | 12 | 13 |
+| `strings` (100k in-place appends) | 2 | 3 | 3 |
 | `alloc` (1M alloc/free) | 9 | 11 | 11 |
+
+v0.0.4 changed no code generation, so this table is unchanged within run-to-run
+variation; it is repeated to show that the compiler work did not cost runtime
+performance.
 
 Reading the table:
 
@@ -52,20 +56,23 @@ Reading the table:
 Hello-world (`fn main() -> i32 { print("Hello, World!"); return 0; }`),
 median of 5–9 runs, milliseconds.
 
-| Operation | v0.0.2 | v0.0.3 | Notes |
+| Operation | v0.0.3 | v0.0.4 | Notes |
 | --- | --- | --- | --- |
-| `zag build -O2` (steady state) | 217 | 45 | runtime objects are cached after the first link |
-| `zag build` (first ever link) | 217 | 230 | compiles the runtime C sources once |
-| `zag run` (build + run) | 217+ | 45 | |
-| `zag emit-ir` | 16.5 | 17.0 | front end + LLVM IR, no optimization |
-| `zag check --no-cache` | 13.1 | 13.0 | front end only |
-| `zag version` | 13.4 | 13.1 | compiler startup, almost all of it `libLLVM` loading |
+| `zag build -O2` (steady state) | 46 | 46 | the link step is 38 ms of it |
+| `zag emit-ir` | 20 | 19 | needs LLVM, so startup is unchanged |
+| `zag check --no-cache` | 16 | 2 | LLVM is no longer loaded for a check |
+| `zag version` | 16 | 2 | startup without `libLLVM` |
 | `cc -O2 hello.c` (reference) | 37 | 37 | C toolchain for comparison |
 
-The build time is now within 8 ms of what the C toolchain alone costs, and
-most of the remaining 45 ms is the link step (`cc` driver plus `ld`).
+The build time is within 8 ms of what the C toolchain alone costs, and most of
+the remaining 46 ms is the link step (`cc` driver plus `ld`).
 
-Generated executable size for hello world: 18 KB (both versions).
+The fixed startup cost is gone: `zag version` and `zag check` no longer map
+`libLLVM.so` at all (about 50 MB of address space and 13 ms of dynamic
+loading). LLVM is loaded with `dlopen` the first time code generation is
+needed, which is why `emit-ir` and `build` are unchanged.
+
+Generated executable size for hello world: 18 KB (unchanged).
 
 ## Compiler: project scaling
 
@@ -73,6 +80,21 @@ Generated executable size for hello world: 18 KB (both versions).
 `gen_synth.py` (a chain of modules, each importing and calling the previous
 one, so the dependency graph is real). Cold runs start with `--clear-cache`.
 Times in milliseconds, memory in MiB.
+
+### v0.0.4
+
+| Project | Files | Cold | Cold RSS | Warm no-op | Warm RSS | Body edit |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1k lines | 2 | 1.4 | 12 | 1.0 | 12 | 1.0 |
+| 10k lines | 27 | 6.8 | 12 | 1.2 | 12 | 1.2 |
+| 100k lines | 276 | 65.6 | 29 | 4.2 | 12 | 4.0 |
+| 1M lines | 2,762 | 669.2 | 289 | 19.2 | 12 | 22.5 |
+| 3.6M lines | 11,215 | 2791.5 | 1167 | 75.9 | 12 | 87.7 |
+| 3.6M lines (wide) | 2,253 | 2036.3 | 1137 | 18.9 | 13 | 20.9 |
+
+Versus v0.0.3 on the same machine and scripts: cold checks are 1.6-10x faster
+(the small cases gain the most because process startup dominated them), peak
+memory is 26-76 % lower, and warm no-op checks are 10-67 % faster.
 
 ### v0.0.3
 
@@ -96,7 +118,23 @@ Times in milliseconds, memory in MiB.
 | 3.6M lines | 11,215 | 4443.6 | 1781 | 92.0 | 53 | 131.5 |
 | 3.6M lines (wide) | 2,253 | 3296.4 | 1777 | 33.0 | 50 | 32.8 |
 
-What changed:
+What changed in v0.0.4:
+
+- **Startup**: LLVM is opened on first use, so a check-only run never maps it.
+  This is worth ~13 ms and ~38 MiB on every `zag check`, `zag version`,
+  `zag fmt` and `zag emit-zir` (warm RSS 50 MiB → 12 MiB, small cold checks
+  15 ms → 1.4 ms).
+- **Cold checking**: 18-36 % faster and 27 % smaller at 1M and 3.6M lines. The
+  AST is half the size (expressions 128 → 64 bytes, statements 80 → 64,
+  tokens 72 → 48), the lexer no longer copies identifier text, and the cache
+  write phase dropped 42 % by writing entries with one `open`/`write`/`close`
+  and by creating the cache directory once per run.
+- **Warm no-op**: 30-67 % faster and 12 MiB instead of 50 MiB, mostly from the
+  same startup change.
+- **Body edit**: 17-36 % faster, from the smaller AST and the faster cache
+  write.
+
+What changed in v0.0.3:
 
 - **Cold checking**: 13–21 % faster on projects above 100k lines, with 10–11 %
   less peak memory. The gains come from a length-first keyword matcher in the
@@ -118,20 +156,32 @@ target on both shapes.
 ### Where the cold check spends its time
 
 At 3.6M lines (11,215 modules), `zag check --clear-cache --timings` reports
-for a 3.60 s cold check: reading and hashing the sources 208 ms (6 %), lexing,
-parsing and interface building 1.92 s (53 %), semantic body checking 474 ms
-(13 %), cache write 823 ms (23 %). Peak memory is the AST: every expression
-node is 128 bytes and a cold check keeps all of them alive until the check
-finishes.
+for a 2.76 s cold check (v0.0.4): reading and hashing the sources 203 ms (7 %),
+lexing, parsing and interface building 1.55 s (56 %), semantic body checking
+385 ms (14 %), cache write 515 ms (19 %). For comparison, v0.0.3 on the same
+project: 3.61 s total, 206 ms / 1.89 s / 467 ms / 884 ms.
+
+Peak memory is still the AST: a cold check keeps every declaration, statement
+and expression alive until the check finishes (1.14 GB at 3.6M lines, 289 MB at
+1M lines). The lexer's token list is already transient (it lives in a
+per-module scratch arena that is released after parsing), and `--stats` reports
+the total arena traffic next to peak RSS so the difference stays visible:
+2.5 GB handed out versus 1.14 GB resident at 3.6M lines.
 
 ## Memory
 
-| Measurement | v0.0.2 | v0.0.3 |
-| --- | --- | --- |
-| Cold check, 3.6M lines | 1781 MiB | 1597 MiB |
-| Cold check, 1M lines | 475 MiB | 429 MiB |
-| Warm check, any size | 50–53 MiB | 50–53 MiB |
-| Hello-world build | 62 MiB | 59 MiB |
+| Measurement | v0.0.2 | v0.0.3 | v0.0.4 |
+| --- | --- | --- | --- |
+| Cold check, 3.6M lines | 1781 MiB | 1597 MiB | 1167 MiB |
+| Cold check, 1M lines | 475 MiB | 429 MiB | 289 MiB |
+| Cold check, 100k lines | 90 MiB | 85 MiB | 29 MiB |
+| Warm check, any size | 50–53 MiB | 50–53 MiB | 12–13 MiB |
+| `zag version` / `zag check` startup | ~50 MiB | ~50 MiB | 1.7–2.9 MiB |
+| Hello-world build | 62 MiB | 59 MiB | 59 MiB |
+
+Memory per line of source on a cold check is 1.19 KB at 1M lines and 1.87 KB at
+3.6M lines (the 3.6M project has fewer modules, so more of each file is body
+code, which is the expensive part).
 
 ## Low-resource behaviour
 
@@ -148,9 +198,15 @@ The compiler does not assume many cores or large memory:
 - Everything else is single-threaded, so memory use stays predictable.
 
 Measured on the reference machine with `--jobs 1`, a warm no-op check of the
-3.6M-line, 11,215-file project takes 229 ms and 52 MiB; with 4 threads it takes
-91 ms and the same memory. A constrained profile (1 core, 2 GB) is therefore
-bounded by single-thread hashing speed and never exceeds ~1.6 GB, which fits.
+3.6M-line, 11,215-file project takes about 230 ms; with 4 threads it takes
+76 ms. Peak memory is 12 MiB either way. A constrained profile (1 core, 2 GB)
+is therefore bounded by single-thread hashing speed, and a cold check of 3.6M
+lines peaks at 1.14 GB, which fits with room to spare.
+
+On the very constrained profile (1 core, 1 GB), a cold check of 3.6M lines is
+the one case that does not fit; a 1M-line project (289 MiB) and any warm check
+(12 MiB) do. `--jobs 1` keeps hashing to one thread, and the compiler never
+spawns background workers of its own.
 
 ## Machine
 

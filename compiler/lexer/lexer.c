@@ -27,11 +27,6 @@ static char advance(Lexer *lx) {
     return c;
 }
 
-static bool match(Lexer *lx, char c) {
-    if (peek(lx) == c) { advance(lx); return true; }
-    return false;
-}
-
 static Loc here(Lexer *lx) { return loc_make(lx->file, lx->line, lx->col); }
 static Loc prev_loc(Lexer *lx) {
     /* location of the last consumed character */
@@ -40,8 +35,22 @@ static Loc prev_loc(Lexer *lx) {
     return loc_make(lx->file, lx->line, col);
 }
 
-/* token list growth is arena-based, amortized doubling */
-static void toklist_push(TokList *out, Arena *arena, Token t) {
+/* Reserves room for `want` tokens so a file does not pay for repeated
+ * doubling-and-copy: one allocation, no copies. */
+static void toklist_reserve(TokList *out, Arena *arena, size_t want) {
+    if (want <= out->cap) return;
+    size_t ncap = out->cap ? out->cap : 128;
+    while (ncap < want) ncap *= 2;
+    Token *nt = (Token *)arena_alloc(arena, ncap * sizeof(Token));
+    if (out->count) memcpy(nt, out->toks, out->count * sizeof(Token));
+    out->toks = nt;
+    out->cap = ncap;
+}
+
+/* Token list growth is arena-based, amortized doubling. The token is passed
+ * by pointer: passing it by value copied 48 bytes on the call and again on
+ * the store, which showed up as ~10% of a cold check. */
+static inline void toklist_push(TokList *out, Arena *arena, const Token *t) {
     if (out->count == out->cap) {
         size_t ncap = out->cap ? out->cap * 2 : 128;
         Token *nt = (Token *)arena_alloc(arena, ncap * sizeof(Token));
@@ -49,7 +58,7 @@ static void toklist_push(TokList *out, Arena *arena, Token t) {
         out->toks = nt;
         out->cap = ncap;
     }
-    out->toks[out->count++] = t;
+    out->toks[out->count++] = *t;
 }
 
 /* Keywords are matched by length first: a linear scan over the table ran
@@ -93,13 +102,30 @@ static TokKind keyword_kind(const char *s, size_t n) {
     return TOK_IDENT;
 }
 
-static bool is_ident_start(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+/* Character classes as a 256-entry table: the lexer tests one of these per
+ * input byte, and the table turns four comparisons into one load. */
+enum { CC_SPACE = 1, CC_DIGIT = 2, CC_IDENT_START = 4, CC_IDENT = 8, CC_HEX = 16 };
+static unsigned char CC[256];
+static bool cc_ready = false;
+
+static void cc_init(void) {
+    if (cc_ready) return;
+    for (int c = 0; c < 256; c++) {
+        unsigned char f = 0;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f')
+            f |= CC_SPACE;
+        if (c >= '0' && c <= '9') f |= CC_DIGIT | CC_IDENT | CC_HEX;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')
+            f |= CC_IDENT_START | CC_IDENT;
+        if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) f |= CC_HEX;
+        CC[c] = f;
+    }
+    cc_ready = true;
 }
-static bool is_ident_char(char c) {
-    return is_ident_start(c) || (c >= '0' && c <= '9');
-}
-static bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+static bool is_ident_start(char c) { return (CC[(unsigned char)c] & CC_IDENT_START) != 0; }
+static bool is_ident_char(char c) { return (CC[(unsigned char)c] & CC_IDENT) != 0; }
+static bool is_digit(char c) { return (CC[(unsigned char)c] & CC_DIGIT) != 0; }
 
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -108,22 +134,50 @@ static int hexval(char c) {
     return -1;
 }
 
-static void skip_block_comment(Lexer *lx) {
-    /* consumed the opening "/ *" already */
+/* Skips whitespace, line comments and block comments in one tight loop over
+ * the raw buffer. The character-at-a-time peek/advance path cost four bounds
+ * checks and a branch per space, which showed up as the largest single item
+ * in cold-check profiles. */
+static void skip_trivia(Lexer *lx) {
+    const char *s = lx->src;
+    size_t n = lx->len, i = lx->pos;
+    int line = lx->line, col = lx->col;
     for (;;) {
-        if (at_end(lx)) {
-            diag_error(lx->diag, prev_loc(lx), "unterminated block comment");
-            return;
+        while (i < n) {
+            char c = s[i];
+            if (c == ' ') { i++; col++; }
+            else if (c == '\n') { i++; line++; col = 1; }
+            else if (c == '\t' || c == '\r') { i++; col++; }
+            else break;
         }
-        char c = advance(lx);
-        if (c == '*' && match(lx, '/')) return;
-        if (c == '/' && peek(lx) == '*') {
-            diag_warn(lx->diag, prev_loc(lx),
-                      "block comments in Zag do not nest; '/*' inside a comment is literal");
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+            i += 2; col += 2;
+            while (i < n && s[i] != '\n') { i++; col++; }
             continue;
         }
+        if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+            i += 2; col += 2;
+            bool closed = false;
+            while (i < n) {
+                if (i + 1 < n && s[i] == '*' && s[i + 1] == '/') {
+                    i += 2; col += 2; closed = true; break;
+                }
+                if (s[i] == '\n') { i++; line++; col = 1; } else { i++; col++; }
+            }
+            lx->pos = i; lx->line = line; lx->col = col;
+            if (!closed) {
+                diag_error(lx->diag, prev_loc(lx), "unterminated block comment");
+                return;
+            }
+            continue;
+        }
+        break;
     }
+    lx->pos = i;
+    lx->line = line;
+    lx->col = col;
 }
+
 
 static void lex_number(Lexer *lx, TokList *out) {
     Loc start = prev_loc(lx);
@@ -142,13 +196,31 @@ static void lex_number(Lexer *lx, TokList *out) {
         advance(lx);
     }
 
-    /* digits with underscore separators */
+    /* Digits with underscore separators. The value is accumulated while scanning;
+ * strtoull into a scratch buffer cost more than the rest of the literal
+ * handling together (44 k literals took 5.6 M instructions). */
+    /* the caller already consumed the first character (a digit, or '.' when
+     * the literal starts with '.') */
+    uint64_t value = 0;
+    size_t ndigits = is_digit(begin[0]) ? 1 : 0;
+    bool overflow = false;
+    bool stopped = false;
+    if (ndigits) value = (uint64_t)(begin[0] - '0');
     for (;;) {
         char c = peek(lx);
-        if (is_digit(c)) { advance(lx); continue; }
-        if (base == 16 && hexval(c) >= 0) { advance(lx); continue; }
-        if (c == '_') { advance(lx); continue; }
-        break;
+        int d;
+        if (is_digit(c)) d = c - '0';
+        else if (base == 16 && (d = hexval(c)) >= 0) { /* hex letter */ }
+        else if (c == '_') { advance(lx); continue; }
+        else break;
+        if (d < base && !stopped) {
+            if (value > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) overflow = true;
+            else value = value * (uint64_t)base + (uint64_t)d;
+        } else {
+            stopped = true;   /* same as strtoull: stop at the first bad digit */
+        }
+        ndigits++;
+        advance(lx);
     }
 
     if (base == 10) {
@@ -176,43 +248,33 @@ static void lex_number(Lexer *lx, TokList *out) {
     size_t nlen = (size_t)(end - begin);
 
     Token t;
-    memset(&t, 0, sizeof t);
     t.loc = start;
     t.text = begin;
-    t.text_len = nlen;
+    t.text_len = (uint32_t)nlen;
+    t.v.ival = 0;
 
-    /* build a clean digit string (strip underscores and base prefixes:
-     * strtoull understands 0x but not 0b/0o) */
-    StrBuf digits; sb_init(&digits, lx->arena);
-    size_t skip = 0;
-    if (nlen >= 2 && begin[0] == '0' &&
-        (begin[1] == 'x' || begin[1] == 'X' || begin[1] == 'b' || begin[1] == 'B' ||
-         begin[1] == 'o' || begin[1] == 'O'))
-        skip = 2;
-    for (size_t i = skip; i < nlen; i++) {
-        if (begin[i] != '_') sb_putc(&digits, begin[i]);
-    }
-    if (sb_cstr(&digits)[0] == '\0' && base != 10) {
+    if (ndigits == 0 && base != 10) {
         diag_error(lx->diag, start, "numeric literal has no digits after the base prefix");
         t.kind = TOK_INVALID;
-        toklist_push(out, lx->arena, t);
+        toklist_push(out, lx->arena, &t);
         return;
     }
 
     if (is_float) {
+        /* floats still go through strtod, but with underscores stripped */
+        StrBuf digits; sb_init(&digits, lx->arena);
+        for (size_t i = 0; i < nlen; i++)
+            if (begin[i] != '_') sb_putc(&digits, begin[i]);
         t.kind = TOK_FLOAT;
-        t.fval = strtod(sb_cstr(&digits), NULL);
+        t.v.fval = strtod(sb_cstr(&digits), NULL);
     } else {
         t.kind = TOK_INT;
-        errno = 0;
-        char *endp = NULL;
-        unsigned long long v = strtoull(sb_cstr(&digits), &endp, base);
-        t.ival = (uint64_t)v;
-        if (errno == ERANGE) {
+        t.v.ival = value;
+        if (overflow) {
             diag_warn(lx->diag, start, "integer literal does not fit in 64 bits and will wrap");
         }
     }
-    toklist_push(out, lx->arena, t);
+    toklist_push(out, lx->arena, &t);
 }
 
 static void lex_string(Lexer *lx, TokList *out) {
@@ -263,17 +325,19 @@ static void lex_string(Lexer *lx, TokList *out) {
         }
     }
     Token t;
-    memset(&t, 0, sizeof t);
     t.kind = TOK_STRING;
     t.loc = start;
-    t.str_val = arena_strdup(lx->arena, sb_cstr(&sb));
-    t.str_len = sb.len;
+    t.v.str.val = NULL;
+    t.v.str.len = 0;
+    t.v.str.val = arena_strdup(lx->arena, sb_cstr(&sb));
+    t.v.str.len = (uint32_t)sb.len;
     t.text = &lx->src[start.col > 0 ? 0 : 0];
     t.text_len = 0;
-    toklist_push(out, lx->arena, t);
+    toklist_push(out, lx->arena, &t);
 }
 
 TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t len, Diag *diag) {
+    cc_init();
     Lexer *lx = (Lexer *)arena_calloc(arena, sizeof(Lexer));
     lx->src = src;
     lx->len = len;
@@ -285,30 +349,21 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
     lx->diag = diag;
 
     TokList *out = (TokList *)arena_calloc(arena, sizeof(TokList));
+    /* Zag averages well under one token per four source bytes; sizing the
+     * list once avoids the doubling copies of a whole file. */
+    toklist_reserve(out, arena, len / 4 + 8);
 
     for (;;) {
-        /* skip whitespace and comments */
-        for (;;) {
-            char c = peek(lx);
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { advance(lx); continue; }
-            if (c == '/' && peek2(lx) == '/') {
-                while (!at_end(lx) && peek(lx) != '\n') advance(lx);
-                continue;
-            }
-            if (c == '/' && peek2(lx) == '*') {
-                advance(lx); advance(lx);
-                skip_block_comment(lx);
-                continue;
-            }
-            break;
-        }
+        skip_trivia(lx);
 
         if (at_end(lx)) {
             Token t;
-            memset(&t, 0, sizeof t);
-            t.kind = TOK_EOF;
             t.loc = here(lx);
-            toklist_push(out, arena, t);
+            t.text = NULL;
+            t.text_len = 0;
+            t.kind = TOK_EOF;
+            t.v.ival = 0;
+            toklist_push(out, arena, &t);
             break;
         }
 
@@ -323,12 +378,12 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
             lx->col += (int)nlen;
 
             Token t;
-            memset(&t, 0, sizeof t);
             t.loc = start;
             t.text = begin;
-            t.text_len = nlen;
+            t.text_len = (uint32_t)nlen;
             t.kind = keyword_kind(begin, nlen);
-            toklist_push(out, arena, t);
+            t.v.ival = 0;
+            toklist_push(out, arena, &t);
             continue;
         }
 
@@ -345,8 +400,10 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
         }
 
         Token t;
-        memset(&t, 0, sizeof t);
         t.loc = start;
+        t.text = NULL;
+        t.text_len = 0;
+        t.v.ival = 0;
         t.kind = TOK_INVALID;
 
         switch (c) {
@@ -438,7 +495,7 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
             continue; /* skip invalid token */
         }
         }
-        toklist_push(out, arena, t);
+        toklist_push(out, arena, &t);
     }
     return out;
 }

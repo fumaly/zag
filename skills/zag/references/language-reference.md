@@ -1,6 +1,6 @@
 # Zag language reference
 
-This is the complete surface of Zag v0.0.3. Anything absent here is absent
+This is the complete surface of Zag v0.0.4. Anything absent here is absent
 from the language.
 
 ## Files and program structure

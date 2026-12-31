@@ -118,19 +118,20 @@ Reference machine: 4 vCPU AMD EPYC 9B14, 16 GB RAM, Linux 6.8, LLVM 19.1.1,
 release build. Full numbers and methodology:
 [docs/benchmarks.md](docs/benchmarks.md).
 
-Compiler time, hello world: 13 ms to check, 17 ms to emit IR, 45 ms to build
+Compiler time, hello world: 2 ms to check, 19 ms to emit IR, 46 ms to build
 and link a native executable (37 ms is what `cc -O2` alone costs). The first
 build compiles the runtime C sources once (230 ms); later links reuse cached
-runtime objects.
+runtime objects. LLVM is loaded on first use, so check-only commands never map
+it: `zag version` and `zag check` start in about 2 ms and use under 3 MB.
 
-Incremental checking, synthetic module chains (v0.0.3):
+Incremental checking, synthetic module chains (v0.0.4):
 
 | Project | Cold check | Warm no-op | Body edit |
 | --- | --- | --- | --- |
-| 100k lines | 104 ms | 17 ms | 17 ms |
-| 1M lines | 929 ms | 34 ms | 34 ms |
-| 3.6M lines | 3.69 s | 91 ms | 92 ms |
-| 3.6M lines, wider modules | 2.59 s | 33 ms | 33 ms |
+| 100k lines | 66 ms | 4 ms | 4 ms |
+| 1M lines | 669 ms | 19 ms | 22 ms |
+| 3.6M lines | 2.79 s | 76 ms | 88 ms |
+| 3.6M lines, wider modules | 2.04 s | 19 ms | 21 ms |
 
 Runtime, compared with equivalent C programs at `-O2` (median of 5, ms):
 integer loops 43 vs 51, float loops 37 vs 37, calls 2 vs 2, array walks 13 vs 13,
@@ -138,8 +139,8 @@ integer loops 43 vs 51, float loops 37 vs 37, calls 2 vs 2, array walks 13 vs 13
 Zag is at parity with C except for recursion, where GCC inlines `fib` into
 itself and LLVM does not.
 
-Cold-check peak memory is about 1.6 GB for 3.6M lines (the AST) and 50 MB for a
-warm check.
+Cold-check peak memory is 289 MB for 1M lines and 1.17 GB for 3.6M lines (the
+AST: a cold check keeps the whole project parsed); a warm check is 12 MB.
 
 ## Platform support
 

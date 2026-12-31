@@ -6,7 +6,7 @@
 command -v zag && zag version
 ```
 
-Typical output: `Zag v0.0.3 (LLVM 19.1.1)`.
+Typical output: `Zag v0.0.4 (LLVM 19.1.1)`.
 
 If `zag` is missing and the Zag source tree is available:
 
@@ -40,6 +40,12 @@ driver (`cc`); override with `ZAG_CC`.
 
 Useful flags for `check`: `--no-cache`, `--clear-cache`, `--stats`,
 `--timings`, `--why`, `--jobs N`, `--cache-dir DIR`, `--no-ownership`.
+`check --stats` also reports peak RSS and arena bytes.
+
+Useful flags for `build`: `-O0`..`-O3`, `--release` (=-O2), `-o name`,
+`--out-dir DIR`, `--target TRIPLE`, `--emit-llvm`, `--emit-obj`, and
+`--stats` / `--timings` / `--profile` for a per-stage timing table, peak RSS
+and executable size.
 
 ## Exit status
 

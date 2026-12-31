@@ -39,15 +39,18 @@ typedef enum {
     TOK_INVALID,      /* unrecognized character */
 } TokKind;
 
+/* 48 bytes: token lists of large files are created and discarded per module,
+ * and every push copies one token, so the size is part of the hot path. */
 typedef struct {
-    TokKind kind;
-    Loc loc;
     const char *text;      /* slice of the source (arena-owned source buffer) */
-    size_t text_len;
-    uint64_t ival;         /* TOK_INT */
-    double fval;           /* TOK_FLOAT */
-    char *str_val;         /* TOK_STRING: decoded bytes (arena-owned) */
-    size_t str_len;
+    Loc loc;
+    uint32_t text_len;
+    TokKind kind;
+    union {
+        uint64_t ival;                                   /* TOK_INT */
+        double fval;                                     /* TOK_FLOAT */
+        struct { char *val; uint32_t len; } str;         /* TOK_STRING decoded */
+    } v;
 } Token;
 
 typedef struct {

@@ -33,23 +33,24 @@ typedef struct FieldInit {
     struct Expr *val;
 } FieldInit;
 
+/* Compact expression node (64 bytes on 64-bit hosts).
+ *
+ * Memory matters here: a large project produces millions of these, and this
+ * is the single largest allocation class in the compiler. The semantic fields
+ * (resolved function/struct/variable/field, element type of alloc/array
+ * literals) describe mutually exclusive expression kinds, so they share one
+ * union; the boolean flags share one byte of bitfields. Field names are kept
+ * for readability at the use sites. */
 typedef struct Expr Expr;
 struct Expr {
-    ExprKind kind;
-    Loc loc;
     Type *type;              /* filled by semantic analysis */
-    bool is_lvalue;           /* expression can be assigned to / addressed */
-    bool is_mut_lvalue;       /* lvalue refers to a mutable location */
-    bool owns_value;          /* semantic: expression yields an owned value */
-    bool append_owned;        /* `s = s + t`: reuse the left buffer */
-    /* filled by semantic analysis */
-    struct FnDecl *fn;        /* EX_CALL: resolved user/extern function */
-    struct StructDecl *sdecl; /* EX_STRUCT_LIT: resolved struct */
-    struct VarSym *sym;       /* EX_IDENT: resolved variable symbol */
-    int builtin;              /* EX_CALL: builtin id (semantic.h BUILTIN_*) */
-    struct FieldDecl *field;  /* EX_FIELD: resolved field declaration */
-    struct Type *arrlit_elem; /* EX_ARR_LIT: element type */
-    struct Type *alloc_elem;  /* EX_CALL alloc(T, n): element type */
+    union {
+        struct FnDecl *fn;        /* EX_CALL: resolved user/extern function */
+        struct StructDecl *sdecl; /* EX_STRUCT_LIT: resolved struct */
+        struct VarSym *sym;       /* EX_IDENT: resolved variable symbol */
+        struct FieldDecl *field;  /* EX_FIELD: resolved field declaration */
+        struct Type *elemtype;    /* EX_ARR_LIT element type; alloc/sizeof type */
+    } s;
     union {
         struct { uint64_t ival; bool neg; } intlit;
         struct { double fval; } floatlit;
@@ -63,13 +64,22 @@ struct Expr {
         struct { Expr *base; Expr *lo; Expr *hi; } slice; /* EX_SLICE */
         struct { Expr *base; const char *name; } field;   /* a.b */
         struct { const char *struct_name; FieldInit **fields; size_t nfields; } structlit;
-        struct { Expr **elems; size_t nelems; bool repeat; size_t rep_count; } arrlit;
+        /* repeat literal: elems[0] is the value and nelems is the count */
+        struct { Expr **elems; size_t nelems; } arrlit;
         struct { Expr *e; Type *to; } cast;
         struct { bool is_mut; Expr *e; } addr;
         Expr *deref;
         struct { Expr *lo, *hi; } range;
         struct { Expr *target; Expr *value; } assign;
     } u;
+    Loc loc;
+    ExprKind kind;
+    uint8_t builtin;          /* EX_CALL: builtin id (semantic.h BUILTIN_*) */
+    unsigned is_lvalue : 1;    /* expression can be assigned to / addressed */
+    unsigned is_mut_lvalue : 1;/* lvalue refers to a mutable location */
+    unsigned owns_value : 1;   /* semantic: expression yields an owned value */
+    unsigned append_owned : 1; /* `s = s + t`: reuse the left buffer */
+    unsigned repeat : 1;       /* EX_ARR_LIT: [value; count] form */
 };
 
 /* ------------------------------------------------------------------ */
@@ -94,7 +104,8 @@ struct Stmt {
         struct { BinOp op; Expr *target; Expr *value; bool append_owned; } compound;   /* target op= value */
         struct { Expr *cond; Stmt *thenb; Stmt *elseb; } ifs;
         struct { Expr *cond; Stmt *body; } whiles;
-        struct { const char *varname; Loc var_loc; Expr *lo, *hi; Stmt *body; struct VarSym *sym; } fors;
+        /* the loop variable's location is the `for` keyword's (st->loc) */
+        struct { const char *varname; Expr *lo, *hi; Stmt *body; struct VarSym *sym; } fors;
         Expr *ret_expr;
         Stmt *defer_stmt;
         Stmt *unsafe_block;

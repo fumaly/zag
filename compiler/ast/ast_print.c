@@ -118,9 +118,15 @@ static void pp_expr(StrBuf *sb, Expr *e) {
         break;
     case EX_ARR_LIT:
         sb_putc(sb, '[');
-        for (size_t i = 0; i < e->u.arrlit.nelems; i++) {
-            if (i) sb_puts(sb, ", ");
-            pp_expr(sb, e->u.arrlit.elems[i]);
+        if (e->repeat) {
+            /* [value; count]: elems[0] is the value, nelems the count */
+            pp_expr(sb, e->u.arrlit.elems[0]);
+            sb_printf(sb, "; %llu", (unsigned long long)e->u.arrlit.nelems);
+        } else {
+            for (size_t i = 0; i < e->u.arrlit.nelems; i++) {
+                if (i) sb_puts(sb, ", ");
+                pp_expr(sb, e->u.arrlit.elems[i]);
+            }
         }
         sb_putc(sb, ']');
         break;
