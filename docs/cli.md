@@ -47,6 +47,7 @@ resolved relative to it (see [modules](language/modules.md)).
 | `--jobs N` | Hashing worker count (0 = automatic) |
 | `--cache-dir <dir>` | Cache directory (default: `.zag-cache` next to the root file) |
 | `--no-ownership` | Skip the ownership/borrow analysis |
+| `--low-memory` | Parse declarations only, then reparse each body while checking (slower, lower peak RSS) |
 
 `--stats` output looks like:
 
@@ -115,6 +116,7 @@ loaded`.
 | `ZAG_NO_RT_CACHE=1` | Compile the runtime sources on every link |
 | `ZAG_VERIFY_IR=1` | Verify the LLVM module after every pass (slow, for debugging) |
 | `ZAG_CACHE_VERIFY=1` | Re-encode cached interfaces and compare hashes (slow, for tests) |
+| `ZAG_STRICT_HASH=1` | Hash every source on a warm check instead of trusting file signatures |
 
 ## Exit status
 

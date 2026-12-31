@@ -94,11 +94,15 @@ typedef struct IncMod {
     bool body_ok;           /* no errors in the body diagnostics */
     bool body_capped;
     uint64_t content_hash;
+    FileSig sig;
     uint64_t iface_hash;
     uint64_t iface_bytes_hash;
+    const char *iface_bytes;  /* canonical interface bytes (arena or entry) */
+    size_t iface_len;
     CacheEntry *entry;
     Module *mod;
     Program *prog;          /* AST when parsed in this run */
+    Arena *body_arena;      /* statements/expressions; released after checking */
     char **imports;
     size_t nimports;
     uint64_t *import_hashes;
@@ -121,6 +125,7 @@ typedef struct Inc {
     size_t mods_cap;
     bool failed;
     bool timing;            /* a caller asked for stats or timings */
+    bool low_memory;        /* drop parsed bodies; reparse when checking */
     const char *fail_reason;
     CheckOutcome *out;
     const char *root_dir;
@@ -170,30 +175,49 @@ static void inc_fail(Inc *in, const char *why) {
 /* ------------------------------------------------------------------ */
 
 static bool read_source(Inc *in, const char *path, char **src, size_t *len,
-                        uint64_t *hash) {
+                        uint64_t *hash, FileSig *sig) {
     double t0 = now_ms();
-    if (read_entire_file(in->arena, path, src, len) != 0) return false;
-    *hash = zag_hash64(*src, *len);
+    if (read_entire_file_hashed(in->arena, path, src, len, hash, sig) != 0) return false;
     in->out->stats.bytes_hashed += *len;
     in->out->hash_ms += now_ms() - t0;
     return true;
 }
 
-static Program *parse_source(Inc *in, const char *path, const char *modname,
-                             const char *src, size_t len) {
+static Program *parse_source(Inc *in, Arena *decl_arena, const char *path,
+                             const char *modname, const char *src, size_t len,
+                             Arena **out_body) {
     /* Tokens are temporary: lex into a private arena and free it after the
      * AST has copied everything it keeps (identifiers are interned). */
     Arena *ta = arena_create();
     double t0 = in->timing ? now_ms() : 0.0;
     TokList *toks = lex_source(ta, path, src, len, in->diag);
     double t1 = in->timing ? now_ms() : 0.0;
-    Program *prog = parse_tokens(in->arena, toks, path, modname, in->diag);
+    Arena *body = arena_create();
+    Program *prog = parse_tokens_into(decl_arena, body, toks, path, modname, in->diag);
     if (in->timing) {
         in->out->lex_ms += t1 - t0;
         in->out->parse_ms += now_ms() - t1;
     }
     arena_destroy(ta);
+    if (out_body) *out_body = body;
+    else arena_destroy(body);
     return prog;
+}
+
+/* Statement and expression nodes are the bulk of a parsed module. Once the
+ * module's body has been checked, nothing reads them again: the comment and
+ * type tables, diagnostics and the serialized interface all live in the
+ * declaration arena. Dropping the body arena after each module keeps the
+ * cold-check peak at roughly one module's AST instead of the whole project's. */
+static void drop_program_bodies(Program *prog, Arena *body) {
+    if (!body) return;
+    if (prog) {
+        for (size_t i = 0; i < prog->ndecls; i++) {
+            Decl *d = prog->decls[i];
+            if (d->kind == DECL_FN) d->u.fn->body = NULL;
+        }
+    }
+    arena_destroy(body);
 }
 
 /* ------------------------------------------------------------------ */
@@ -257,7 +281,7 @@ static Module *make_module(Inc *in, Program *prog, const char *name,
 }
 
 static void annotate_program(Inc *in, Program *prog, const char *name, bool is_root) {
-    Arena *a = in->arena;
+    Arena *a = prog->arena ? prog->arena : in->arena;
     for (size_t i = 0; i < prog->ndecls; i++) {
         Decl *d = prog->decls[i];
         if (d->kind == DECL_FN) {
@@ -307,6 +331,7 @@ typedef struct MvWorker {
     int tid;
     int nt;
     uint64_t bytes;
+    bool strict;              /* ZAG_STRICT_HASH=1: ignore metadata */
 } MvWorker;
 
 static bool import_path_matches(Inc *in, const char *name, const char *from_dir,
@@ -325,21 +350,39 @@ static bool import_path_matches(Inc *in, const char *name, const char *from_dir,
 
 static void mv_run(MvWorker *w) {
     for (size_t i = (size_t)w->tid; i < w->n; i += (size_t)w->nt) {
-        uint64_t h = 0;
-        size_t sz = 0;
-        if (hash_file_fast(w->man->mods[i].path, &h, &sz) != 0) {
-            w->changed[i] = 1;
-            continue;
+        const ManifestMod *mm = &w->man->mods[i];
+        FileSig sig;
+        bool have_sig = file_signature(mm->path, &sig);
+        bool matched = false;
+        /* Metadata match is the warm no-op fast path: a compiler run should
+         * not have to read every source file to discover that nothing
+         * changed. ZAG_STRICT_HASH=1 forces full content verification. */
+        if (!w->strict && have_sig && file_sig_eq(&sig, &mm->sig)) {
+            w->hashes[i] = mm->content_hash;
+            matched = true;
+        } else {
+            uint64_t h = 0;
+            size_t sz = 0;
+            if (hash_file_fast(mm->path, &h, &sz) != 0) {
+                w->changed[i] = 1;
+                continue;
+            }
+            w->hashes[i] = h;
+            w->bytes += sz;
+            if (h != mm->content_hash) {
+                w->changed[i] = 1;
+                continue;
+            }
+            matched = true;
         }
-        w->hashes[i] = h;
-        w->bytes += sz;
-        if (h != w->man->mods[i].content_hash) {
-            w->changed[i] = 1;
-            continue;
-        }
-        for (size_t j = 0; j < w->man->mods[i].nimports; j++) {
-            if (!import_path_matches(w->in, w->man->mods[i].imports[j], w->dirs[i],
-                                     w->man->mods[i].dep_paths[j])) {
+        if (!matched) continue;
+        /* A new file can shadow an import even when every source is byte
+         * identical, so resolve every recorded import on a warm check. The
+         * manifest maps only existing modules; each probe is a stat, not a
+         * source read. */
+        for (size_t j = 0; j < mm->nimports; j++) {
+            if (!import_path_matches(w->in, mm->imports[j], w->dirs[i],
+                                     mm->dep_paths[j])) {
                 w->changed[i] = 1;
                 break;
             }
@@ -363,9 +406,9 @@ static void *mv_thread(void *arg) {
 
 typedef struct MvResult { bool all_match; uint64_t bytes; } MvResult;
 
-/* Re-hashes every source file listed in the manifest and re-resolves every
- * import. Files whose hash matched are recorded as known hashes so the
- * incremental loader can skip reading them again. */
+/* Checks every source file listed in the manifest and re-resolves every
+ * import. Files whose signature or hash matched are recorded as known hashes
+ * so the incremental loader can skip reading them again. */
 static MvResult manifest_verify(Inc *in, const Manifest *man, int jobs) {
     MvResult r;
     r.all_match = true;
@@ -383,6 +426,9 @@ static MvResult manifest_verify(Inc *in, const Manifest *man, int jobs) {
     if (nt < 1) nt = 1;
     if (nt > 16) nt = 16;
 
+    const char *strict_env = getenv("ZAG_STRICT_HASH");
+    bool strict = strict_env && strict_env[0] == '1' && strict_env[1] == '\0';
+
     MvWorker *ws = (MvWorker *)arena_alloc(in->arena, (size_t)nt * sizeof(MvWorker));
     for (int t = 0; t < nt; t++) {
         ws[t].in = in;
@@ -394,6 +440,7 @@ static MvResult manifest_verify(Inc *in, const Manifest *man, int jobs) {
         ws[t].tid = t;
         ws[t].nt = nt;
         ws[t].bytes = 0;
+        ws[t].strict = strict;
     }
 #if defined(_WIN32)
     HANDLE *th = (HANDLE *)arena_alloc(in->arena, (size_t)nt * sizeof(HANDLE));
@@ -479,9 +526,11 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     uint64_t hash = 0;
     uint64_t *known = (uint64_t *)strmap_get_cstr(&in->known_hashes, path);
     bool forced = strmap_get_cstr(&in->force_parse, path) != NULL;
-    if (known && !forced) {
+    if (known && !forced && file_signature(path, &m->sig)) {
+        /* The hash was verified from the manifest; refresh the signature so
+         * the next manifest keeps the warm-path shortcut for this module. */
         hash = *known;
-    } else if (!read_source(in, path, &src, &len, &hash)) {
+    } else if (!read_source(in, path, &src, &len, &hash, &m->sig)) {
         diag_error_file(in->diag, path, 0, 0, "cannot read source file '%s'", path);
         inc_fail(in, "unreadable source");
         m->loading = false;
@@ -525,6 +574,8 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
                     m->mod = mod;
                     m->iface_hash = ih;
                     m->iface_bytes_hash = ibh;
+                    m->iface_bytes = (const char *)e->raw + e->iface_off;
+                    m->iface_len = e->iface_len;
                     m->interface_ok = true;
                     m->pre_diags = e->diags;
                     m->npre = e->ndiags;
@@ -552,7 +603,7 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     /* ---- parse the module ---- */
     if (!src) {
         uint64_t nh = 0;
-        if (!read_source(in, path, &src, &len, &nh)) {
+        if (!read_source(in, path, &src, &len, &nh, &m->sig)) {
             diag_error_file(in->diag, path, 0, 0, "cannot read source file '%s'", path);
             inc_fail(in, "unreadable source");
             m->loading = false;
@@ -566,7 +617,7 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
         }
     }
     size_t pre_start = in->diag->count;
-    Program *prog = parse_source(in, path, is_root ? NULL : name, src, len);
+    Program *prog = parse_source(in, in->arena, path, is_root ? NULL : name, src, len, &m->body_arena);
     if (diag_has_errors(in->diag)) {
         inc_fail(in, "parse error");
         m->loading = false;
@@ -586,6 +637,15 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
 
     /* interface-phase warnings from this file only */
     m->pre_diags = diag_snapshot_since(in->diag, pre_start, &m->npre);
+
+    if (in->low_memory) {
+        /* The declarations stay (the interface and symbol tables need them);
+         * the body is reparsed one module at a time when it is checked. Drop
+         * it before recursing into imports so the peak covers one module. */
+        drop_program_bodies(prog, m->body_arena);
+        m->body_arena = NULL;
+        if ((in->nmods & 31) == 0) heap_trim();
+    }
 
     if (is_root) {
         const char *from_dir = path_dirname(in->arena, path);
@@ -620,8 +680,13 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     }
 
     double t_hash = in->timing ? now_ms() : 0.0;
-    cache_interface_hashes(in->arena, mod, &m->iface_bytes_hash, &m->iface_hash);
+    StrBuf ifb;
+    m->iface_bytes_hash = cache_encode_interface(in->arena, mod, &ifb);
+    m->iface_bytes = ifb.data ? ifb.data : "";
+    m->iface_len = ifb.len;
+    m->iface_hash = cache_merkle_hash(in->arena, mod, m->iface_bytes_hash);
     if (in->timing) in->out->module_ms += now_ms() - t_hash;
+    if (in->low_memory) m->prog = NULL;
     m->interface_ok = true;
     m->body_valid = false;
     in->out->stats.body_misses++;
@@ -766,6 +831,8 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
         m->body_capped = diag->errors_capped;
         m->body_valid = !m->body_capped;
         m->body_checked = true;
+        drop_program_bodies(m->prog, m->body_arena);
+        m->body_arena = NULL;
     }
     if (has_unresolved(diag, bstart)) return false;
     double t_body1 = now_ms();
@@ -788,6 +855,7 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
         IncMod *m = (IncMod *)strmap_get_cstr(&lmods, mm->path);
         if (strmap_get_cstr(&changed, mm->path) && m) {
             nmm[i].content_hash = m->content_hash;
+            nmm[i].sig = m->sig;
             nmm[i].iface_bytes_hash = m->iface_bytes_hash;
             nmm[i].diag_start = (uint32_t)dc;
             if (m->npre) { memcpy(nd + dc, m->pre_diags, m->npre * sizeof(DiagEntry)); dc += m->npre; }
@@ -817,7 +885,8 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
         if (m->npre) memcpy(all, m->pre_diags, m->npre * sizeof(DiagEntry));
         if (m->nbody) memcpy(all + m->npre, m->body_diags, m->nbody * sizeof(DiagEntry));
         cache_write(lin.cache, m->mod, m->body_valid, m->body_ok, m->body_capped,
-                    all, nd2, man->context_hash);
+                    all, nd2, man->context_hash, m->iface_bytes, m->iface_len,
+                    m->iface_bytes_hash);
     }
 
     lout.used_incremental = true;
@@ -918,6 +987,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
     strmap_init(&in.force_parse, arena);
 
     in.timing = opts->stats || opts->timings;
+    in.low_memory = opts->low_memory;
     const char *tag = incremental_cache_tag(arena, opts->ownership);
     in.tag_hash = zag_hash64(tag, strlen(tag));
     in.cache = cache_open(arena, root_file, opts->use_cache, opts->cache_dir, tag);
@@ -1033,23 +1103,29 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         int errs0 = diag->errors;
         bool cap0 = diag->errors_capped;
         Program *prog = m->prog;
+        Arena *temp_decl = NULL;
         if (!prog) {
             /* interface came from the cache; parse the body on demand */
             char *src = NULL;
             size_t len = 0;
             uint64_t hash = 0;
-            if (!read_source(&in, m->path, &src, &len, &hash) || hash != m->content_hash) {
+            if (!read_source(&in, m->path, &src, &len, &hash, &m->sig) || hash != m->content_hash) {
                 inc_fail(&in, "source changed while checking");
                 break;
             }
-            prog = parse_source(&in, m->path, m->is_root ? NULL : m->name, src, len);
+            Arena *decl_arena = in.arena;
+            if (in.low_memory) temp_decl = decl_arena = arena_create();
+            prog = parse_source(&in, decl_arena, m->path, m->is_root ? NULL : m->name,
+                                src, len, &m->body_arena);
             if (diag_has_errors(diag)) {
+                if (temp_decl) { drop_program_bodies(prog, m->body_arena); arena_destroy(temp_decl); m->body_arena = NULL; }
                 inc_fail(&in, "parse error while checking body");
                 break;
             }
             annotate_program(&in, prog, m->name, m->is_root);
             sem_resolve_ast(in.sem, prog);
             if (diag_has_errors(diag)) {
+                if (temp_decl) { drop_program_bodies(prog, m->body_arena); arena_destroy(temp_decl); m->body_arena = NULL; }
                 inc_fail(&in, "type resolution failed while checking body");
                 break;
             }
@@ -1062,6 +1138,9 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         m->body_capped = cap0 || diag->errors_capped;
         /* A capped diagnostic stream cannot be replayed faithfully. */
         m->body_valid = !m->body_capped;
+        drop_program_bodies(m->prog, m->body_arena);
+        m->body_arena = NULL;
+        if (temp_decl) arena_destroy(temp_decl);
     }
     out->body_ms = now_ms() - t_body;
 
@@ -1094,7 +1173,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
             nd = m->npre + m->nbody;
         }
         cache_write(in.cache, m->mod, m->body_valid, m->body_ok, m->body_capped, all, nd,
-                    in.context_hash);
+                    in.context_hash, m->iface_bytes, m->iface_len, m->iface_bytes_hash);
     }
     /* ---- whole-program manifest ---- */
     bool complete = !diag->errors_capped;
@@ -1111,6 +1190,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         mm[nm].name = m->name ? m->name : "";
         mm[nm].path = m->path;
         mm[nm].content_hash = m->content_hash;
+        mm[nm].sig = m->sig;
         mm[nm].iface_bytes_hash = m->iface_bytes_hash;
         mm[nm].diag_start = (uint32_t)dcount;
         if (m->npre) { memcpy(md + dcount, m->pre_diags, m->npre * sizeof(DiagEntry)); dcount += m->npre; }

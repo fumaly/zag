@@ -28,6 +28,8 @@ fn main() -> i32 {
   use-after-free, double free, use-after-move, returned references to locals and
   conflicting `&mut` borrows, plus leak warnings.
 - **Incremental checking** with a content-hashed, per-module cache.
+- **A bootstrap path to self-hosting**: the lexer is written in Zag and
+  differential-tested against the C compiler. The C compiler remains Stage 0.
 
 ## What Zag is not
 
@@ -124,23 +126,31 @@ build compiles the runtime C sources once (230 ms); later links reuse cached
 runtime objects. LLVM is loaded on first use, so check-only commands never map
 it: `zag version` and `zag check` start in about 2 ms and use under 3 MB.
 
-Incremental checking, synthetic module chains (v0.0.4):
+Incremental checking, synthetic module chains (v0.0.5):
 
 | Project | Cold check | Warm no-op | Body edit |
 | --- | --- | --- | --- |
-| 100k lines | 68 ms | 3 ms | 4 ms |
-| 1M lines | 685 ms | 19 ms | 19 ms |
-| 3.6M lines | 2.77 s | 75 ms | 76 ms |
-| 3.6M lines, wider modules | 2.03 s | 19 ms | 19 ms |
+| 100k lines | 58 ms | 2.2 ms | 2.3 ms |
+| 1M lines | 571 ms | 13.3 ms | 13.3 ms |
+| 3.6M lines | 2.37 s | 52 ms | 53 ms |
+| 3.6M lines, wider modules | 1.61 s | 11 ms | 11 ms |
+
+Against v0.0.4 on the same machine: cold checks are 14–21 % faster, warm no-op
+checks are 21–41 % faster, body edits are 28–41 % faster, and peak memory is
+6–10 % lower.
 
 Runtime, compared with equivalent C programs at `-O2` (median of 5, ms):
-integer loops 43 vs 51, float loops 37 vs 37, calls 2 vs 2, array walks 13 vs 13,
-1M alloc/free 11 vs 9, 100k string appends 3 vs 2, recursive `fib(32)` 7 vs 5.
+integer loops 43 vs 53, float loops 38 vs 37, calls 2 vs 2, array walks 12 vs 14,
+1M alloc/free 11 vs 10, 100k string appends 3 vs 2, recursive `fib(32)` 7 vs 5.
 Zag is at parity with C except for recursion, where GCC inlines `fib` into
 itself and LLVM does not.
 
-Cold-check peak memory is 289 MB for 1M lines and 1.17 GB for 3.6M lines (the
-AST: a cold check keeps the whole project parsed); a warm check is 12 MB.
+Cold-check peak memory is 259 MB for 1M lines and 1.05 GB for 3.6M lines,
+because a cold check keeps every module's declarations alive; statement and
+expression arenas are released after each module is checked. A warm check is
+12 MB. `zag check --low-memory` keeps only declarations resident and reparses
+each body while checking, lowering the 3.6M-line peak to 535 MB at a 13–30 %
+time cost.
 
 ## Platform support
 
@@ -157,6 +167,7 @@ AST: a cold check keeps the whole project parsed); a warm check is 12 MB.
   [memory](docs/language/memory.md), [modules](docs/language/modules.md)
 - Compiler: [architecture](docs/compiler/architecture.md),
   [incremental compilation](docs/compiler/incremental-compilation.md),
+  [self-hosting](docs/compiler/self-hosting.md),
   [cross-compilation](docs/compiler/cross-compilation.md)
 - [CLI reference](docs/cli.md), [standard library](docs/standard-library.md),
   [benchmarks](docs/benchmarks.md)

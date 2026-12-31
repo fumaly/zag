@@ -4,6 +4,92 @@ All notable changes to the Zag language and compiler are documented here.
 Zag uses a sequential three-component version scheme (v0.0.1, v0.0.2, ...);
 the final component increments every release and the scheme never jumps.
 
+## v0.0.5 — 2026-12-31
+
+Performance and bootstrap release. The C11 compiler stays Stage 0 and keeps
+the LLVM C API backend. The language surface is unchanged; the only new
+standard-library functions are `io.read_all` and `strings.byte_at`, and the
+version adds no breaking syntax or semantic change.
+
+Headline, same machine and scripts: at 1 M lines a cold `zag check` fell from
+700 ms / 289 MB to 571 ms / 260 MB, a warm no-op check from 19 ms to 13.3 ms,
+and a body edit from 19.2 ms to 13.3 ms. At 3.6 M lines cold checking fell from
+2.77 s / 1167 MB to 2.37 s / 1055 MB and warm checking from 75 ms to 52 ms.
+
+### Self-hosting foundation
+
+- Added Stage 1 layout under `compiler/selfhost/`; Stage 0 remains the trusted
+  compiler and every command still runs through it.
+- Ported the lexer to Zag: `compiler/selfhost/lexer/lexer.zag` defines token
+  records, source positions, byte/scanner utilities, keyword and operator
+  recognition, numeric scanning, string escape validation and lexer
+  diagnostics. `driver.zag` reads stdin and emits a canonical token stream.
+- Added `tests/differential/lexer_diff.py`, which builds the Zag driver with
+  Stage 0 and compares it with `tests/bootstrap/lexer_ref.c`. v0.0.5 result:
+  532/532 inputs identical (32 fixed/edge/corpus inputs plus 500 deterministic
+  fuzz inputs) for token kinds, lines, columns, raw source text and diagnostic
+  codes/positions.
+- Added `docs/compiler/self-hosting.md` with the Stage 0/1/2 architecture,
+  build and test commands, the planned C ABI boundary, missing language
+  capabilities, and explicit limits. This release does **not** claim Stage 2 or
+  self-hosting: only the lexer is written in Zag.
+
+### Compiler speed
+
+- Source loading now reads and hashes in one pass (`read_entire_file_hashed`),
+  removing the second traversal of every file. At 1 M lines, read+hash fell
+  from 50 ms to 35 ms; at 3.6 M lines from ~190 ms to 133 ms.
+- The incremental warm path stores a `FileSig` (size, mtime/ctime ns, inode)
+  per entry and skips re-hashing unchanged files, while still re-resolving
+  every import with a stat so a new file cannot shadow a dependency.
+  `ZAG_STRICT_HASH=1` forces full content hashing. Cache format is 5.
+- Cached interface bytes are reused directly on a hit instead of re-encoded,
+  and a body arena is released as soon as a module's body is checked.
+- The lexer tracks `line_start` instead of scanning a line for every column;
+  `skip_trivia` skips 8-byte and 4-byte space words on the indentation path.
+- `zag_hash_name` hashes short identifiers a word at a time with the existing
+  avalanche; the parser keeps a 64-entry intern cache.
+- Release builds use LTO by default (`-DZAG_LTO=OFF` disables it). This lowered
+  body-check and total time by roughly 2–10 % in local measurements.
+- Module-local unqualified function calls now resolve inside imported modules.
+  Previously a module had to qualify calls to its own helpers; this blocked
+  writing real components in Zag.
+
+Phase timings at 1 M lines (median, `--clear-cache --timings`): total
+655 → 557 ms, hash 50 → 35, lex 80 → 49, parse 154 → 148, body 93 → 64,
+cache write 117 → 95. At 3.6 M lines: total ~2.8 s → 2.33 s, hash 203 → 133,
+body 385 → 265, write 515 → 413.
+
+### Memory
+
+- `zag check --low-memory` keeps declarations and interfaces only, reparses
+  each module body while checking, and trims the allocator periodically. At
+  3.6 M lines it lowers peak RSS from 1053 MB to 535 MB (+13 % time); at 1 M
+  lines from 259 MB to 132 MB (+30 % time).
+- Peak RSS for a normal cold check is 259 MB at 1 M lines and 1055 MB at
+  3.6 M lines; a warm check is 12 MB.
+
+### Runtime
+
+- No code-generation change. Runtime benchmarks are at parity with v0.0.4
+  within run-to-run noise: integer 43 vs 44 ms, float 38 vs 38, calls 2 vs 2,
+  arrays 12 vs 13, strings 3 vs 3, alloc 11 vs 11; recursive `fib(32)` remains
+  7 ms against C's 5 ms.
+- Added `zag_io_read_all` and `zag_strings_byte_at` to the C runtime for the
+  self-hosted lexer. Both are ordinary runtime helpers and are not called by
+  generated code unless a program uses them.
+
+### Compatibility
+
+- Cache format bumped from 4 to 5. Older caches are ignored and rebuilt
+  automatically; source compatibility is unchanged.
+- All 8 pre-existing CTest suites pass, plus new hash, perf-guard and
+  differential suites (11 CTest tests in total).
+- Executable size for hello world: 18,432 → 18,560 bytes (LTO/code layout,
+  +0.7 %). Cache size at 1 M lines: 6.07 MB → 6.16 MB (+1.5 %, from the stored
+  file signature) while warm checking became 1.43× faster and cold checking
+  1.20× faster.
+
 ## v0.0.4 — 2026-12-31
 
 Performance and memory release. The compiler stays C11 and keeps the LLVM C

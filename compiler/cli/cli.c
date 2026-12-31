@@ -100,6 +100,8 @@ static void print_help(FILE *out) {
     "  --timings                    print phase timings\n"
     "  --why                        explain each module's cache decision\n"
     "  --jobs N                     hashing worker count (0 = automatic)\n"
+    "  --low-memory                 discard module bodies after parsing (slower,\n"
+    "                               much lower peak memory on large projects)\n"
     "  --cache-dir <dir>            override the cache directory\n"
     "  --no-ownership               disable ownership/borrow checking\n"
     "\n"
@@ -451,6 +453,7 @@ static int cmd_check(int argc, char **argv) {
         else if (!strcmp(a, "--why")) opts.why = true;
         else if (!strcmp(a, "--timings")) opts.timings = true;
         else if (!strcmp(a, "--no-ownership")) opts.ownership = false;
+        else if (!strcmp(a, "--low-memory")) opts.low_memory = true;
         else if (!strcmp(a, "--cache-dir")) {
             if (++i >= argc) { fprintf(stderr, "zag: --cache-dir requires a directory\n"); return EXIT_USAGE; }
             opts.cache_dir = argv[i];

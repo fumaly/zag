@@ -12,6 +12,7 @@
 #define mkdir(path, mode) _mkdir(path)
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -52,6 +53,13 @@ double zag_perf_now_ms(void) {
 
 void zag_perf_add(ZagStage s, double ms) {
     if ((int)s >= 0 && s < ZP_COUNT) zag_perf.stage_ms[s] += ms;
+}
+
+void heap_trim(void) {
+#if defined(__GLIBC__)
+    extern int malloc_trim(size_t) __attribute__((weak));
+    if (malloc_trim) malloc_trim(0);
+#endif
 }
 
 long zag_rss_kb(void) {
@@ -325,6 +333,102 @@ uint64_t zag_hash_mix(uint64_t h, uint64_t v) {
     return h;
 }
 
+/* Short keys (identifiers, type names, paths) dominate map traffic. This
+ * variant mixes one machine word at a time and finishes with the same
+ * avalanche as zag_hash64; it is used where the length is already known. */
+uint64_t zag_hash_name(const char *s, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ ((uint64_t)n * 0xC2B2AE3D27D4EB4Full);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t k;
+        memcpy(&k, s + i, 8);
+        h = rotl64(h ^ k, 29) * 0x9E3779B185EBCA87ull;
+    }
+    if (i < n) {
+        uint64_t k = 0;
+        memcpy(&k, s + i, n - i);
+        h = (h ^ k) * 0x9E3779B185EBCA87ull;
+    }
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 33;
+    return h;
+}
+
+typedef struct {
+    uint64_t a, b, c, d;
+    uint64_t total;
+    unsigned char buf[32];
+    size_t nbuf;
+} HashStream;
+
+static void hs_block(HashStream *s, const unsigned char *p) {
+    s->a = rotl64(s->a ^ read64(p), 31) * 0x9E3779B185EBCA87ull;
+    s->b = rotl64(s->b ^ read64(p + 8), 29) * 0xC2B2AE3D27D4EB4Full;
+    s->c = rotl64(s->c ^ read64(p + 16), 27) * 0x165667B19E3779F9ull;
+    s->d = rotl64(s->d ^ read64(p + 24), 25) * 0x27D4EB2F165667C5ull;
+}
+
+static void hs_init(HashStream *s) {
+    s->a = 0x9E3779B97F4A7C15ull;
+    s->b = 0xC2B2AE3D27D4EB4Full;
+    s->c = 0x165667B19E3779F9ull;
+    s->d = 0x27D4EB2F165667C5ull;
+    s->total = 0;
+    s->nbuf = 0;
+}
+
+static void hs_update(HashStream *s, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    s->total += len;
+    if (s->nbuf) {
+        size_t take = 32 - s->nbuf;
+        if (take > len) take = len;
+        memcpy(s->buf + s->nbuf, p, take);
+        s->nbuf += take;
+        p += take;
+        len -= take;
+        if (s->nbuf < 32) return;
+        hs_block(s, s->buf);
+        s->nbuf = 0;
+    }
+    while (len >= 32) {
+        hs_block(s, p);
+        p += 32;
+        len -= 32;
+    }
+    if (len) {
+        memcpy(s->buf, p, len);
+        s->nbuf = len;
+    }
+}
+
+static uint64_t hs_final(HashStream *s) {
+    uint64_t h = s->a ^ rotl64(s->b, 17) ^ rotl64(s->c, 33) ^ rotl64(s->d, 49);
+    const unsigned char *p = s->buf;
+    size_t len = s->nbuf;
+    while (len >= 8) {
+        h = rotl64(h ^ read64(p), 31) * 0x9E3779B185EBCA87ull;
+        p += 8;
+        len -= 8;
+    }
+    if (len) {
+        uint64_t k = 0;
+        memcpy(&k, p, len);
+        h ^= k;
+        h *= 0x9E3779B185EBCA87ull;
+    }
+    h ^= s->total * 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 33;
+    return h;
+}
+
 uint64_t zag_hash64(const void *data, size_t len) {
     /* Four independent 64-bit lanes keep the dependency chain short; this is
      * a non-cryptographic content hash used for cache keys. */
@@ -379,7 +483,7 @@ char *arena_intern(Arena *a, const char *s, size_t n) {
     if (m->cap == 0 || (m->count + 1) * 4 >= m->cap * 3)
         strmap_rehash(m, m->cap ? m->cap * 2 : 256);
     /* one hash per identifier occurrence: probe, then insert the copy */
-    uint64_t h = zag_hash64(s, n);
+    uint64_t h = zag_hash_name(s, n);
     size_t i = h & (m->cap - 1);
     for (;;) {
         StrMapSlot *slot = &m->slots[i];
@@ -424,7 +528,7 @@ void strmap_init(StrMap *m, Arena *arena) {
 
 void *strmap_get(StrMap *m, const char *key, size_t klen) {
     if (!m->cap) return NULL;
-    uint64_t h = zag_hash64(key, klen);
+    uint64_t h = zag_hash_name(key, klen);
     size_t i = h & (m->cap - 1);
     for (;;) {
         StrMapSlot *s = &m->slots[i];
@@ -443,7 +547,7 @@ void *strmap_put_or_get(StrMap *m, const char *key, size_t klen, void *val,
                         bool *inserted) {
     if (m->cap == 0 || (m->count + 1) * 4 >= m->cap * 3)
         strmap_rehash(m, m->cap ? m->cap * 2 : 16);
-    uint64_t h = zag_hash64(key, klen);
+    uint64_t h = zag_hash_name(key, klen);
     size_t i = h & (m->cap - 1);
     for (;;) {
         StrMapSlot *s = &m->slots[i];
@@ -467,7 +571,7 @@ void *strmap_put_or_get(StrMap *m, const char *key, size_t klen, void *val,
 bool strmap_put(StrMap *m, const char *key, size_t klen, void *val) {
     if (m->cap == 0 || (m->count + 1) * 4 >= m->cap * 3)
         strmap_rehash(m, m->cap ? m->cap * 2 : 16);
-    uint64_t h = zag_hash64(key, klen);
+    uint64_t h = zag_hash_name(key, klen);
     size_t i = h & (m->cap - 1);
     for (;;) {
         StrMapSlot *s = &m->slots[i];
@@ -631,6 +735,62 @@ int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *ou
     return 0;
 }
 
+#if !defined(_WIN32) && !defined(_MSC_VER)
+int read_entire_file_hashed(Arena *a, const char *path, char **out_data,
+                            size_t *out_len, uint64_t *out_hash, FileSig *sig) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    size_t cap = (size_t)st.st_size + 1;
+    char *buf = (char *)arena_alloc(a, cap);
+    HashStream hs;
+    hs_init(&hs);
+    size_t off = 0;
+    for (;;) {
+        if (off == cap) {
+            size_t ncap = cap * 2;
+            buf = (char *)arena_resize(a, buf, cap, ncap);
+            cap = ncap;
+        }
+        ssize_t got = read(fd, buf + off, cap - off);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (got == 0) break;
+        hs_update(&hs, buf + off, (size_t)got);
+        off += (size_t)got;
+    }
+    close(fd);
+    buf[off] = '\0';
+    if (sig) {
+        sig->size = (uint64_t)off;
+#if defined(__APPLE__)
+        sig->mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec;
+        sig->ctime_ns = (uint64_t)st.st_ctimespec.tv_sec * 1000000000ull + (uint64_t)st.st_ctimespec.tv_nsec;
+#else
+        sig->mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
+        sig->ctime_ns = (uint64_t)st.st_ctim.tv_sec * 1000000000ull + (uint64_t)st.st_ctim.tv_nsec;
+#endif
+        sig->inode = (uint64_t)st.st_ino;
+    }
+    *out_data = buf;
+    *out_len = off;
+    *out_hash = hs_final(&hs);
+    return 0;
+}
+#else
+int read_entire_file_hashed(Arena *a, const char *path, char **out_data,
+                            size_t *out_len, uint64_t *out_hash, FileSig *sig) {
+    if (read_entire_file(a, path, out_data, out_len) != 0) return -1;
+    *out_hash = zag_hash64(*out_data, *out_len);
+    if (sig) file_signature(path, sig);
+    return 0;
+}
+#endif
+
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -643,6 +803,35 @@ void hash_file_fast_release(void) {
     free(g_hash_buf);
     g_hash_buf = NULL;
     g_hash_cap = 0;
+}
+
+bool file_signature(const char *path, FileSig *out) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return false;
+    ULARGE_INTEGER sz, wt;
+    sz.LowPart = d.nFileSizeLow; sz.HighPart = d.nFileSizeHigh;
+    wt.LowPart = d.ftLastWriteTime.dwLowDateTime;
+    wt.HighPart = d.ftLastWriteTime.dwHighDateTime;
+    out->size = sz.QuadPart;
+    out->mtime_ns = wt.QuadPart * 100ull;
+    out->ctime_ns = out->mtime_ns;
+    out->inode = 0;
+    return true;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    out->size = (uint64_t)st.st_size;
+#if defined(__APPLE__)
+    out->mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec;
+    out->ctime_ns = (uint64_t)st.st_ctimespec.tv_sec * 1000000000ull + (uint64_t)st.st_ctimespec.tv_nsec;
+#else
+    out->mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
+    out->ctime_ns = (uint64_t)st.st_ctim.tv_sec * 1000000000ull + (uint64_t)st.st_ctim.tv_nsec;
+#endif
+    out->inode = (uint64_t)st.st_ino;
+    return true;
+#endif
 }
 
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
@@ -682,6 +871,35 @@ int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
 }
 #else
 void hash_file_fast_release(void) {}
+
+bool file_signature(const char *path, FileSig *out) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return false;
+    ULARGE_INTEGER sz, wt;
+    sz.LowPart = d.nFileSizeLow; sz.HighPart = d.nFileSizeHigh;
+    wt.LowPart = d.ftLastWriteTime.dwLowDateTime;
+    wt.HighPart = d.ftLastWriteTime.dwHighDateTime;
+    out->size = sz.QuadPart;
+    out->mtime_ns = wt.QuadPart * 100ull;
+    out->ctime_ns = out->mtime_ns;
+    out->inode = 0;
+    return true;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    out->size = (uint64_t)st.st_size;
+#if defined(__APPLE__)
+    out->mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)st.st_mtimespec.tv_nsec;
+    out->ctime_ns = (uint64_t)st.st_ctimespec.tv_sec * 1000000000ull + (uint64_t)st.st_ctimespec.tv_nsec;
+#else
+    out->mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
+    out->ctime_ns = (uint64_t)st.st_ctim.tv_sec * 1000000000ull + (uint64_t)st.st_ctim.tv_nsec;
+#endif
+    out->inode = (uint64_t)st.st_ino;
+    return true;
+#endif
+}
 
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
     FILE *f = fopen(path, "rb");

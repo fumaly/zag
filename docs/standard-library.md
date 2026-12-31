@@ -9,8 +9,8 @@ import are listed at the end.
 | Module | Contents |
 | --- | --- |
 | `core` | `panic(message: str)` |
-| `io` | `write(s: str)`, `read_line() -> str` |
-| `strings` | `len`, `concat`, `eq`, `contains` |
+| `io` | `write(s: str)`, `read_line() -> str`, `read_all() -> str` |
+| `strings` | `len`, `concat`, `eq`, `contains`, `byte_at` |
 | `math` | `sqrt`, `pow`, `abs`, `abs_i`, `floor`, `ceil`, `round`, `min`, `max`, `min_i`, `max_i` |
 | `memory` | `alloc_bytes(n)`, `realloc(p, n)`, `size_of(T)` |
 | `platform` | `os()`, `arch()` |
@@ -40,8 +40,9 @@ fn main() -> i32 {
 }
 ```
 
-`read_line` returns `""` at end of input. The returned `str` is allocated;
-free it when you are done with it.
+`read_line` returns `""` at end of input. `read_all` reads the whole of stdin
+including newlines, which is what the self-hosted lexer driver uses. Both
+return an allocated `str`; free it when you are done with it.
 
 ## strings
 
@@ -61,7 +62,9 @@ fn main() -> i32 {
 ```
 
 `strings.*` functions work on bytes. `len` counts bytes, and `contains`
-performs a byte-substring search.
+performs a byte-substring search. `byte_at(s, i)` returns byte `i` as `u8`, or
+`0` when `i` is out of range; it avoids allocating a one-byte slice in byte
+scanners.
 
 ## math
 

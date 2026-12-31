@@ -418,6 +418,13 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
         /* shadowed by a local variable? variables cannot be called */
         VarSym *shadow = scope_find_local(s->scope, name);
         FnDecl *fd = sem_find_fn(s, name);
+        /* Inside an imported module, unqualified calls resolve against that
+         * module first; names of other modules stay reachable qualified. */
+        if (!fd && s->cur_module && s->cur_module[0]) {
+            char qbuf[1024];
+            int qn = snprintf(qbuf, sizeof qbuf, "%s.%s", s->cur_module, name);
+            if (qn > 0 && (size_t)qn < sizeof qbuf) fd = sem_find_fn(s, qbuf);
+        }
         if (!fd) {
             diag_error(s->diag, e->loc, "unknown function '%s'", name);
             if (shadow)
@@ -1408,16 +1415,21 @@ void sem_validate_entry(Sem *s) {
 }
 
 void sem_check_module_bodies(Sem *s, Module *m) {
+    const char *prev_module = s->cur_module;
+    s->cur_module = m->name;
     for (size_t i = 0; i < m->nfns; i++) {
         FnDecl *fd = m->fns[i];
         if (!fd->body || fd->analyzed) continue;
         fd->analyzed = true;
         check_fn_body(s, fd);
     }
+    s->cur_module = prev_module;
     m->body_checked = true;
 }
 
 void sem_check_program_bodies(Sem *s, Program *prog) {
+    const char *prev_module = s->cur_module;
+    s->cur_module = prog->module_name;
     for (size_t i = 0; i < prog->ndecls; i++) {
         Decl *d = prog->decls[i];
         if (d->kind != DECL_FN) continue;
@@ -1428,6 +1440,7 @@ void sem_check_program_bodies(Sem *s, Program *prog) {
     }
     /* the transient scope scratch is the last thing body checking uses; drop
      * its chunks instead of holding them until the process exits */
+    s->cur_module = prev_module;
     if (s->scratch) {
         arena_destroy(s->scratch);
         s->scratch = NULL;

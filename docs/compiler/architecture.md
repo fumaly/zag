@@ -18,6 +18,10 @@ Zag source
 `zag check` stops after semantic analysis and runs a separate incremental
 driver (see [incremental compilation](incremental-compilation.md)).
 
+The C implementation is Stage 0 of the bootstrap: it is the compiler you are
+running and the reference for the components being ported to Zag. The lexer is
+the first Stage 1 component; see [self-hosting](self-hosting.md).
+
 All compiler memory comes from arenas that are destroyed at the end of a
 compilation, so the compiler cannot leak by construction. The one long-lived
 allocation is the standard-input buffer used by `zag fmt`.
@@ -57,6 +61,8 @@ fallback for platforms where the shared library cannot be found at runtime.
 | `compiler/optimizer`, `compiler/linker` | passes and native linking |
 | `compiler/incremental`, `compiler/cache` | `zag check` cache |
 | `compiler/cli` | command interface |
+| `compiler/selfhost` | Stage 1 components written in Zag (see [self-hosting](self-hosting.md)) |
+| `tests/differential` | Stage 0 vs Stage 1 equivalence tests |
 | `runtime` | C runtime linked into Zag programs |
 | `std` | standard library modules |
 | `third_party` | vendored LLVM 19.1 C API headers |

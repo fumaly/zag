@@ -18,6 +18,8 @@
  */
 #include "parser.h"
 
+typedef struct { const char *text; uint32_t len; char *interned; } InternSlot;
+
 typedef struct {
     Token *toks;
     size_t count;
@@ -29,6 +31,7 @@ typedef struct {
     const char *module_name;
     Program *prog;
     bool no_struct_lit;   /* true while parsing if/while conditions etc. */
+    InternSlot icache[64];/* recent identifier interning results */
 } Parser;
 
 static Token *cur(Parser *p) { return &p->toks[p->pos]; }
@@ -63,12 +66,27 @@ static void prog_add_decl(Parser *p, Decl *d) {
     prog->decls[prog->ndecls++] = d;
 }
 
+/* Identifiers repeat heavily (the same names across functions and lines).
+ * A tiny direct-mapped cache skips the hash and probe for those repeats. */
+static char *intern_text(Parser *p, const char *s, size_t n) {
+    if (n == 0) return arena_intern(p->arena, s, 0);
+    size_t idx = (n * 7 + (unsigned char)s[0] * 31 + (unsigned char)s[n - 1]) & 63;
+    InternSlot *slot = &p->icache[idx];
+    if (slot->text && slot->len == n && !memcmp(slot->text, s, n))
+        return slot->interned;
+    char *v = arena_intern(p->arena, s, n);
+    slot->text = s;
+    slot->len = (uint32_t)n;
+    slot->interned = v;
+    return v;
+}
+
 static char *ident_text(Parser *p, Token *t) {
     if (t->kind != TOK_IDENT) {
         diag_error(p->diag, t->loc, "expected identifier, found %s", tok_kind_name(t->kind));
         return NULL;
     }
-    return arena_intern(p->arena, t->text, t->text_len);
+    return intern_text(p, t->text, t->text_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -79,7 +97,7 @@ static Type *parse_type(Parser *p) {
     Token *t = cur(p);
     if (t->kind == TOK_IDENT) {
         advance(p);
-        char *name = arena_intern(p->arena, t->text, t->text_len);
+        char *name = intern_text(p, t->text, t->text_len);
         Type *prim = type_from_name(p->arena, name);
         if (prim) return prim;
         /* named (struct) type; resolved during semantic analysis */
@@ -194,8 +212,8 @@ static Expr *parse_primary(Parser *p) {
         advance(p);
         Expr *e = expr_new(p->body, EX_STRING, t->loc);
         /* token buffers may live in a temporary lexer arena */
-        e->u.strlit.str = arena_memdup(p->body, t->v.str.val ? t->v.str.val : "", t->v.str.len + 1);
-        e->u.strlit.len = t->v.str.len;
+        e->u.strlit.str = arena_memdup(p->body, t->v.sval ? t->v.sval : "", t->text_len + 1);
+        e->u.strlit.len = t->text_len;
         return e;
     }
     case TOK_KW_TRUE: case TOK_KW_FALSE: {
@@ -207,7 +225,7 @@ static Expr *parse_primary(Parser *p) {
     case TOK_IDENT: {
         advance(p);
         Expr *e = expr_new(p->body, EX_IDENT, t->loc);
-        e->u.ident.name = arena_intern(p->arena, t->text, t->text_len);
+        e->u.ident.name = intern_text(p, t->text, t->text_len);
         return e;
     }
     case TOK_LPAREN: {
@@ -388,7 +406,7 @@ static Expr *parse_postfix(Parser *p) {
             }
             Expr *f = expr_new(p->body, EX_FIELD, t->loc);
             f->u.field.base = e;
-            f->u.field.name = arena_intern(p->arena, name->text, name->text_len);
+            f->u.field.name = intern_text(p, name->text, name->text_len);
             e = f;
             continue;
         }
@@ -759,7 +777,7 @@ static void parse_import(Parser *p, Token *kw) {
         match(p, TOK_SEMI);
         return;
     }
-    char *name = arena_intern(p->arena, prev(p)->text, prev(p)->text_len);
+    char *name = intern_text(p, prev(p)->text, prev(p)->text_len);
     if (!match(p, TOK_SEMI))
         diag_error(p->diag, cur(p)->loc, "expected ';' after import statement");
     Decl *d = decl_new(p->arena, DECL_IMPORT, kw->loc);

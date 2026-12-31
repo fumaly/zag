@@ -83,3 +83,8 @@ unsigned char zag_strings_contains(const char *h, long long hl,
                                    const char *n, long long nl) {
     return zag_str_contains(h, hl, n, nl);
 }
+
+unsigned char zag_strings_byte_at(const char *s, long long len, long long i) {
+    if (i < 0 || i >= len) return 0;
+    return (unsigned char)s[i];
+}

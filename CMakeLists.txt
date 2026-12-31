@@ -6,8 +6,23 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-set(ZAG_VERSION "0.0.4")
+set(ZAG_VERSION "0.0.5")
 set(ZAG_PROJECT "Zag")
+
+# Link-time optimization pays off for the compiler's many small helpers
+# (arena, string-map, lexer and AST accessors). It is limited to optimized
+# configurations and can be disabled with -DZAG_LTO=OFF.
+option(ZAG_LTO "Enable link-time optimization in optimized builds" ON)
+if(ZAG_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT ZAG_LTO_SUPPORTED OUTPUT ZAG_LTO_ERROR)
+    if(ZAG_LTO_SUPPORTED)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO TRUE)
+    else()
+        message(STATUS "LTO unavailable: ${ZAG_LTO_ERROR}")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # LLVM discovery
@@ -285,6 +300,11 @@ foreach(test_src ${ZAG_UNIT_TESTS})
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
 
+# Stage 1 self-hosting: C reference lexer for differential testing.
+add_executable(lexer_ref tests/bootstrap/lexer_ref.c)
+target_include_directories(lexer_ref PRIVATE compiler)
+target_link_libraries(lexer_ref PRIVATE zagcore)
+
 # Integration test harness: compiles and executes .zag programs.
 add_executable(zagtest tests/integration/harness.c)
 target_include_directories(zagtest PRIVATE compiler)
@@ -311,6 +331,20 @@ if(Python3_Interpreter_FOUND)
              COMMAND ${Python3_EXECUTABLE}
                      ${CMAKE_SOURCE_DIR}/skills/zag/validate.py
                      --zag $<TARGET_FILE:zag>)
+
+    # Cheap speed/memory guard: catches order-of-magnitude regressions.
+    add_test(NAME zag_perf_guard
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_SOURCE_DIR}/tests/benchmarks/perf_guard.py
+                     --zag $<TARGET_FILE:zag>)
+
+    # Stage 0 vs Stage 1 lexer: identical tokens, positions and diagnostics.
+    add_test(NAME zag_selfhost_lexer
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_SOURCE_DIR}/tests/differential/lexer_diff.py
+                     --zag $<TARGET_FILE:zag>
+                     --ref $<TARGET_FILE:lexer_ref>
+                     --src ${CMAKE_SOURCE_DIR})
 endif()
 
 # ---------------------------------------------------------------------------

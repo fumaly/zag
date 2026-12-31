@@ -53,16 +53,16 @@ static void test_strings(void) {
     TokList *t = lex_ok("\"hello\" \"a\\nb\" \"\\x41\\x42\" \"quote:\\\"\"");
     UT_CHECK(t->count == 5);
     UT_CHECK(t->toks[0].kind == TOK_STRING);
-    UT_CHECK(t->toks[0].v.str.len == 5);
-    UT_CHECK_STR(t->toks[0].v.str.val, "hello");
-    UT_CHECK(t->toks[1].v.str.len == 3);
-    UT_CHECK(t->toks[1].v.str.val[1] == '\n');
-    UT_CHECK_STR(t->toks[2].v.str.val, "AB");
-    UT_CHECK_STR(t->toks[3].v.str.val, "quote:\"");
+    UT_CHECK(t->toks[0].text_len == 5);
+    UT_CHECK_STR(t->toks[0].v.sval, "hello");
+    UT_CHECK(t->toks[1].text_len == 3);
+    UT_CHECK(t->toks[1].v.sval[1] == '\n');
+    UT_CHECK_STR(t->toks[2].v.sval, "AB");
+    UT_CHECK_STR(t->toks[3].v.sval, "quote:\"");
 
     /* UTF-8 content is preserved byte-exact */
     TokList *u = lex_ok("\"héllo\"");
-    UT_CHECK(u->toks[0].v.str.len == 6); /* h + 2-byte é + llo */
+    UT_CHECK(u->toks[0].text_len == 6); /* h + 2-byte é + llo */
 }
 
 static void test_operators(void) {

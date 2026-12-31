@@ -244,13 +244,17 @@ uint64_t cache_merkle_hash(Arena *a, Module *m, uint64_t bytes_hash) {
     return h;
 }
 
+uint64_t cache_encode_interface(Arena *a, Module *m, StrBuf *out) {
+    sb_init(out, a);
+    encode_interface(a, m, out);
+    return zag_hash64(out->data ? out->data : "", out->len);
+}
+
 void cache_interface_hashes(Arena *a, Module *m, uint64_t *bytes_hash,
                             uint64_t *merkle_hash) {
     ArenaMark mark = arena_mark(a);
     StrBuf b;
-    sb_init(&b, a);
-    encode_interface(a, m, &b);
-    uint64_t bh = zag_hash64(b.data ? b.data : "", b.len);
+    uint64_t bh = cache_encode_interface(a, m, &b);
     if (bytes_hash) *bytes_hash = bh;
     if (merkle_hash) *merkle_hash = cache_merkle_hash(a, m, bh);
     arena_release(a, mark);
@@ -526,18 +530,21 @@ static int write_entry_file(const char *path, const char *data, size_t len) {
 
 bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
                  bool body_capped, DiagEntry *diags, size_t ndiags,
-                 uint64_t context_hash) {
+                 uint64_t context_hash, const char *iface_in, size_t iface_len_in,
+                 uint64_t iface_bytes_hash) {
     if (!db->enabled) return false;
-    /* Encoding buffers are scratch: release them so a cold check of a large
-     * project does not retain one entry-sized buffer per module (~100 MB at
-     * 3.6 M lines). */
     ArenaMark mark = arena_mark(db->arena);
     Arena *a = db->arena;
 
     StrBuf iface;
-    sb_init(&iface, a);
-    encode_interface(a, m, &iface);
-    uint64_t iface_bytes_hash = zag_hash64(iface.data ? iface.data : "", iface.len);
+    if (!iface_in) {
+        iface_bytes_hash = cache_encode_interface(a, m, &iface);
+    } else {
+        iface.data = (char *)iface_in;
+        iface.len = iface_len_in;
+        iface.cap = iface_len_in;
+        iface.arena = NULL;
+    }
 
     /* meta: source locations in the same canonical order */
     StrBuf meta;
@@ -645,6 +652,10 @@ bool cache_manifest_write(CacheDB *db, const char *root, bool complete,
         put_str(&b, mods[i].path);
         put64(&b, mods[i].content_hash);
         put64(&b, mods[i].iface_bytes_hash);
+        put64(&b, mods[i].sig.size);
+        put64(&b, mods[i].sig.mtime_ns);
+        put64(&b, mods[i].sig.ctime_ns);
+        put64(&b, mods[i].sig.inode);
         put32(&b, mods[i].diag_start);
         put32(&b, mods[i].diag_count);
         put32(&b, (uint32_t)mods[i].nimports);
@@ -716,6 +727,10 @@ bool cache_manifest_load(CacheDB *db, const char *root, Manifest *out) {
         mods[i].path = get_str(&c, db->arena);
         mods[i].content_hash = get64(&c);
         mods[i].iface_bytes_hash = get64(&c);
+        mods[i].sig.size = get64(&c);
+        mods[i].sig.mtime_ns = get64(&c);
+        mods[i].sig.ctime_ns = get64(&c);
+        mods[i].sig.inode = get64(&c);
         mods[i].diag_start = get32(&c);
         mods[i].diag_count = get32(&c);
         uint32_t ni = get32(&c);
