@@ -206,34 +206,15 @@ set(ZAG_COMPILER_SOURCES
     compiler/linker/linker.c
 )
 
-add_executable(zag ${ZAG_COMPILER_SOURCES})
-target_include_directories(zag PRIVATE compiler)
+# Only main.c is built here; everything else comes from zagcore below, so the
+# compiler sources are compiled once instead of once per target.
+add_executable(zag compiler/main.c)
+target_include_directories(zag PRIVATE compiler ${LLVM_INCLUDE_DIR})
 if(MSVC)
     target_compile_options(zag PRIVATE /W3)
     target_compile_definitions(zag PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
 else()
     target_compile_options(zag PRIVATE -Wall -Wextra)
-endif()
-target_compile_definitions(zag PRIVATE
-    ZAG_VERSION_STRING="${ZAG_VERSION}")
-target_include_directories(zag PRIVATE ${LLVM_INCLUDE_DIR})
-if(ZAG_LLVM_DYNAMIC)
-    target_compile_definitions(zag PRIVATE ZAG_LLVM_DYNAMIC=1
-        ZAG_LLVM_SONAME="${ZAG_LLVM_SONAME}")
-    if(ZAG_LLVM_LIBPATH)
-        target_compile_definitions(zag PRIVATE ZAG_LLVM_LIBPATH="${ZAG_LLVM_LIBPATH}")
-    endif()
-    if(LLVM_LIBDIR)
-        target_compile_definitions(zag PRIVATE ZAG_LLVM_LIBDIR="${LLVM_LIBDIR}")
-    endif()
-    target_link_libraries(zag PRIVATE ${CMAKE_DL_LIBS})
-else()
-    target_link_libraries(zag PRIVATE ${ZAG_LLVM_LINK_LIBS})
-endif()
-target_link_libraries(zag PRIVATE Threads::Threads)
-if(WIN32)
-    # GetProcessMemoryInfo (peak RSS reporting) lives in Psapi.dll.
-    target_link_libraries(zag PRIVATE psapi)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -270,6 +251,12 @@ target_include_directories(zagcore PUBLIC compiler ${LLVM_INCLUDE_DIR})
 if(ZAG_LLVM_DYNAMIC)
     target_compile_definitions(zagcore PUBLIC ZAG_LLVM_DYNAMIC=1
         ZAG_LLVM_SONAME="${ZAG_LLVM_SONAME}")
+    if(ZAG_LLVM_LIBPATH)
+        target_compile_definitions(zagcore PUBLIC ZAG_LLVM_LIBPATH="${ZAG_LLVM_LIBPATH}")
+    endif()
+    if(LLVM_LIBDIR)
+        target_compile_definitions(zagcore PUBLIC ZAG_LLVM_LIBDIR="${LLVM_LIBDIR}")
+    endif()
 endif()
 if(MSVC)
     target_compile_options(zagcore PRIVATE /W3)
@@ -284,10 +271,10 @@ else()
     target_link_libraries(zagcore PUBLIC ${ZAG_LLVM_LINK_LIBS} Threads::Threads)
 endif()
 
-if(ZAG_LLVM_DYNAMIC)
-    target_link_libraries(zag PRIVATE zagcore)
-else()
-    target_link_libraries(zag PRIVATE zagcore ${ZAG_LLVM_LINK_LIBS})
+target_link_libraries(zag PRIVATE zagcore)
+if(WIN32)
+    # GetProcessMemoryInfo (peak RSS reporting) lives in Psapi.dll.
+    target_link_libraries(zagcore PUBLIC psapi)
 endif()
 
 file(GLOB ZAG_UNIT_TESTS CONFIGURE_DEPENDS tests/unit/test_*.c)

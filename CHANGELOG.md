@@ -124,6 +124,9 @@ v0.0.2 tests still pass.
   directory (`$XDG_CACHE_HOME/zag/rt`), keyed by runtime sources, C driver and
   compiler version. `zag build` of hello world: 217 ms → 45 ms.
 - The linker driver runs from an argument vector instead of a shell string.
+- The compiler sources are compiled once instead of twice: `zag` builds only
+  `main.c` and links `zagcore`, which the unit tests use. Clean build of the
+  compiler: 3.65 s -> 2.12 s on 4 cores.
 - Runtime string concatenation lost its out-parameter: `zag_str_concat` returns
   `{ptr, len}`, so the append loop no longer keeps a spill slot.
 - Runtime helpers carry `nounwind`, `nocapture` and `noreturn` attributes.
