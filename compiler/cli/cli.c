@@ -530,9 +530,8 @@ static void print_build_report(const char *exe, int rc) {
            (double)zag_rss_peak_kb() / 1024.0, (double)zag_perf.alloc_bytes / (1024.0 * 1024.0),
            (unsigned long long)zag_perf.chunks, (unsigned long long)zag_perf.allocs);
     if (exe) {
-        struct stat st;
-        if (stat(exe, &st) == 0)
-            printf("executable: %s (%lld bytes)\n", exe, (long long)st.st_size);
+        uint64_t sz = file_size_bytes(exe);
+        if (sz) printf("executable: %s (%llu bytes)\n", exe, (unsigned long long)sz);
     }
     (void)rc;
 }

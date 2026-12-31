@@ -43,16 +43,28 @@ static const char *const CANDIDATES[] = {
     ZAG_LLVM_SONAME,
 #endif
     "libLLVM.so",
+    "libLLVM-25.so",
+    "libLLVM-24.so",
+    "libLLVM-23.so",
+    "libLLVM-22.so",
+    "libLLVM-21.so",
+    "libLLVM-20.so",
     "libLLVM-19.so",
     "libLLVM-18.so",
     "libLLVM-17.so",
     "libLLVM-16.so",
     "libLLVM-15.so",
     "libLLVM.dylib",
+    "libLLVM-21.dylib",
+    "libLLVM-20.dylib",
     "libLLVM-19.dylib",
     "libLLVM-18.dylib",
     "LLVM-C.dll",
 };
+
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
 
 #if defined(_WIN32)
 typedef HMODULE zag_lib_t;
@@ -66,6 +78,30 @@ typedef void *zag_lib_t;
 static zag_lib_t lib_open(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
 static void *lib_sym(zag_lib_t h, const char *name) { return dlsym(h, name); }
 static void lib_close(zag_lib_t h) { dlclose(h); }
+#endif
+
+#if !defined(_WIN32) && defined(ZAG_LLVM_LIBDIR)
+/* Distribution packages ship only the versioned object (libLLVM-21.so.1),
+ * without the libLLVM.so development symlink, and the version is not known at
+ * compile time. Open the newest match in the configured libdir. */
+static zag_lib_t lib_open_in_libdir(char *out, size_t outsz) {
+    DIR *d = opendir(ZAG_LLVM_LIBDIR);
+    if (!d) return NULL;
+    char best[256] = {0};
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *n = de->d_name;
+        if (strncmp(n, "libLLVM", 7) != 0) continue;
+        if (strstr(n, "LLVM-C")) continue;   /* C API wrapper, not libLLVM */
+        if (!strstr(n, ".so") && !strstr(n, ".dylib")) continue;
+        if (strlen(n) >= sizeof best) continue;
+        if (strcmp(n, best) > 0) snprintf(best, sizeof best, "%s", n);
+    }
+    closedir(d);
+    if (!best[0]) return NULL;
+    snprintf(out, outsz, "%s/%s", ZAG_LLVM_LIBDIR, best);
+    return lib_open(out);
+}
 #endif
 
 int zag_llvm_ensure(void) {
@@ -91,6 +127,13 @@ int zag_llvm_ensure(void) {
             if (ntried < 63) tried[ntried++] = CANDIDATES[i];
         }
     }
+#if !defined(_WIN32) && defined(ZAG_LLVM_LIBDIR)
+    if (!lib) {
+        char path[1200];
+        lib = lib_open_in_libdir(path, sizeof path);
+        if (lib) snprintf(g_path, sizeof g_path, "%s", path);
+    }
+#endif
     if (!lib) {
         StrBuf sb;
         Arena *tmp = arena_create();
@@ -127,9 +170,8 @@ const char *zag_llvm_library_path(void) { return g_path[0] ? g_path : "libLLVM";
 
 #else
 
-/* Non-dynamic build: the symbols come from the linker. */
-int zag_llvm_ensure(void) { return 0; }
-const char *zag_llvm_error(void) { return ""; }
-const char *zag_llvm_library_path(void) { return "(linked)"; }
+/* Non-dynamic build: llvm_dyn.h provides inline stubs and the linker
+ * resolves the real symbols. */
+typedef int zag_llvm_dyn_translation_unit_is_not_empty;
 
 #endif /* ZAG_LLVM_DYNAMIC */

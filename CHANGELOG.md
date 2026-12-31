@@ -67,6 +67,14 @@ that does not generate code (`version`, `check`, `fmt`, `emit-zir`).
 
 ### Fixed
 
+- Windows and macOS builds: the lazy loader no longer defines its stubs twice
+  (the header already provides them), `--stats` reports the executable size
+  without POSIX `struct stat`, peak RSS uses `mach_task_basic_info` on macOS
+  (`_POSIX_C_SOURCE` hides `ru_maxrss`), and `psapi` is linked on Windows.
+- The lazy loader finds LLVM where distributions put it: the object CMake
+  discovered is tried first, then versioned names, then a scan of the
+  configured LLVM libdir for `libLLVM-<version>.so*` / `libLLVM.dylib`.
+
 - LeakSanitizer found two leaks that the arena model did not cover: the
   per-function semantic scratch arena (`Sem.scratch`) was never released, and
   each hashing worker's thread-local 64 KB file buffer stayed allocated after

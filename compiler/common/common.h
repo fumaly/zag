@@ -245,6 +245,9 @@ int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size);
 void hash_file_fast_release(void);
 int write_entire_file(const char *path, const char *data, size_t len);
 int file_exists(const char *path);
+/* Size of a regular file in bytes, 0 when it cannot be read. Portable:
+ * fopen/fseek/ftell only, no POSIX stat. */
+uint64_t file_size_bytes(const char *path);
 int dir_exists(const char *path);
 int mkdir_p(const char *path);
 /* Recursively deletes a file or directory. Best effort; ignores ENOENT. */

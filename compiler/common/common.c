@@ -17,6 +17,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Performance counters                                                 */
 /* ------------------------------------------------------------------ */
@@ -66,9 +70,13 @@ long zag_rss_kb(void) {
     long page = (long)(sysconf(_SC_PAGESIZE) / 1024);
     return (long)resident * (page ? page : 4);
 #elif defined(__APPLE__)
-    struct rusage ru;
-    if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)(ru.ru_maxrss / 1024);
-    return 0;
+    /* _POSIX_C_SOURCE hides ru_maxrss, so ask the kernel directly. */
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (long)(info.resident_size / 1024);
 #else
     return 0;
 #endif
@@ -81,9 +89,12 @@ long zag_rss_peak_kb(void) {
         return (long)(pmc.PeakWorkingSetSize / 1024);
     return 0;
 #elif defined(__APPLE__)
-    struct rusage ru;
-    if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)(ru.ru_maxrss / 1024);
-    return 0;
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) != KERN_SUCCESS)
+        return 0;
+    return (long)(info.resident_size_max / 1024);
 #else
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru) == 0) return (long)ru.ru_maxrss;  /* already KiB */
@@ -704,6 +715,15 @@ int file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (f) { fclose(f); return 1; }
     return 0;
+}
+
+uint64_t file_size_bytes(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long n = ftell(f);
+    fclose(f);
+    return n > 0 ? (uint64_t)n : 0;
 }
 
 int dir_exists(const char *path) {

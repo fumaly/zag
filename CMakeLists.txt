@@ -163,7 +163,21 @@ if(ZAG_LLVM_LAZY AND NOT MSVC)
     endif()
 endif()
 if(ZAG_LLVM_DYNAMIC)
-    message(STATUS "LLVM is loaded lazily at runtime (${ZAG_LLVM_SONAME})")
+    # Prefer a concrete file: distributions often ship only the versioned
+    # object (libLLVM-21.so.1) with no libLLVM.so development symlink.
+    if(LLVM_LIBDIR AND IS_DIRECTORY "${LLVM_LIBDIR}")
+        file(GLOB _zag_llvm_objects
+            "${LLVM_LIBDIR}/libLLVM.so"
+            "${LLVM_LIBDIR}/libLLVM.dylib"
+            "${LLVM_LIBDIR}/libLLVM-*.so*"
+            "${LLVM_LIBDIR}/libLLVM-*.dylib")
+        if(_zag_llvm_objects)
+            list(SORT _zag_llvm_objects)
+            list(GET _zag_llvm_objects 0 _zag_llvm_first)
+            set(ZAG_LLVM_LIBPATH "${_zag_llvm_first}")
+        endif()
+    endif()
+    message(STATUS "LLVM is loaded lazily at runtime (${ZAG_LLVM_SONAME}${ZAG_LLVM_LIBPATH})")
 else()
     message(STATUS "LLVM is linked directly")
 endif()
@@ -209,11 +223,18 @@ if(ZAG_LLVM_DYNAMIC)
     if(ZAG_LLVM_LIBPATH)
         target_compile_definitions(zag PRIVATE ZAG_LLVM_LIBPATH="${ZAG_LLVM_LIBPATH}")
     endif()
+    if(LLVM_LIBDIR)
+        target_compile_definitions(zag PRIVATE ZAG_LLVM_LIBDIR="${LLVM_LIBDIR}")
+    endif()
     target_link_libraries(zag PRIVATE ${CMAKE_DL_LIBS})
 else()
     target_link_libraries(zag PRIVATE ${ZAG_LLVM_LINK_LIBS})
 endif()
 target_link_libraries(zag PRIVATE Threads::Threads)
+if(WIN32)
+    # GetProcessMemoryInfo (peak RSS reporting) lives in Psapi.dll.
+    target_link_libraries(zag PRIVATE psapi)
+endif()
 
 # ---------------------------------------------------------------------------
 # Runtime library (C). Both a static library and the plain sources are made
