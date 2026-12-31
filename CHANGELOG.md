@@ -39,8 +39,9 @@ and a body edit from 19.2 ms to 13.3 ms. At 3.6 M lines cold checking fell from
 - Source loading now reads and hashes in one pass (`read_entire_file_hashed`),
   removing the second traversal of every file. At 1 M lines, read+hash fell
   from 50 ms to 35 ms; at 3.6 M lines from ~190 ms to 133 ms.
-- The incremental warm path stores a `FileSig` (size, mtime/ctime ns, inode)
-  per entry and skips re-hashing unchanged files, while still re-resolving
+- The incremental warm path stores a `FileSig` (size, mtime/ctime ns,
+  inode on POSIX; last-write/change time and file index on Windows) per entry
+  and skips re-hashing unchanged files, while still re-resolving
   every import with a stat so a new file cannot shadow a dependency.
   `ZAG_STRICT_HASH=1` forces full content hashing. Cache format is 5.
 - Cached interface bytes are reused directly on a hit instead of re-encoded,

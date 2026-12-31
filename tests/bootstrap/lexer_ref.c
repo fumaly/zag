@@ -5,6 +5,10 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static size_t offset_of(const char *src, size_t len, int line, int col) {
     size_t off = 0;
@@ -50,6 +54,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s file.zag\n", argv[0]);
         return 2;
     }
+#ifdef _WIN32
+    /* Match the Zag runtime, which writes bytes without CRLF translation. */
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     Arena *arena = arena_create();
     char *src = NULL;
     size_t len = 0;

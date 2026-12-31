@@ -24,8 +24,18 @@ static inline void zag_rt_prepare_stdout(void) {
         done = 1;
     }
 }
+
+/* Source and token streams are byte-oriented too, so CRLF must survive. */
+static inline void zag_rt_prepare_stdin(void) {
+    static int done = 0;
+    if (!done) {
+        _setmode(_fileno(stdin), _O_BINARY);
+        done = 1;
+    }
+}
 #else
 static inline void zag_rt_prepare_stdout(void) {}
+static inline void zag_rt_prepare_stdin(void) {}
 #endif
 
 #if defined(_WIN32) && defined(ZAGRT_BUILD)

@@ -11,6 +11,7 @@ void zag_io_write(const char *p, long long len) {
 }
 
 void zag_io_read_all(ZagStr *out) {
+    zag_rt_prepare_stdin();
     size_t cap = 4096, len = 0;
     unsigned char *buf = (unsigned char *)malloc(cap + 1);
     if (!buf) goto oom;

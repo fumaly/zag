@@ -15,8 +15,9 @@ manifest verification  ->  interface restore  ->  body checking  ->  write-back
 1. **Manifest verification.** The previous complete check leaves a manifest
    that records every source path, content hash, file signature, interface
    hashes, imports, resolved dependency paths and diagnostics. On the next run
-   every file's signature (size, mtime, ctime, inode) is checked in parallel
-   (`--jobs`). A matching signature reuses the recorded content hash; a
+   every file's signature (size, mtime, ctime/change time, inode/file ID) is
+   checked in parallel (`--jobs`). A matching signature reuses the recorded
+   content hash; a
    different signature hashes the file. Every recorded import is also
    re-resolved with a stat, so a newly added file cannot silently shadow a
    dependency. If every hash matches and the cache tag is current, the
@@ -59,8 +60,9 @@ much as a cold check (bodies dominate) with interfaces served from cache.
 File identity is a fast path, content is the authority. If the signature
 matches, the stored content hash is reused; if the signature differs, the file
 is read and hashed, so a timestamp-only change with identical bytes still
-hits. A rewrite changes ctime on POSIX even when mtime is restored, which is
-why the default catches same-size edits. `ZAG_STRICT_HASH=1` removes the
+hits. A rewrite changes ctime on POSIX and ChangeTime on Windows even when
+mtime is restored, which is why the default catches same-size edits on both
+platforms. `ZAG_STRICT_HASH=1` removes the
 signature shortcut entirely and hashes every source; use it on filesystems with
 coarse or unreliable timestamps, or when the strongest content guarantee is
 required.

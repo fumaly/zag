@@ -1,4 +1,10 @@
 /* common.c - arena allocator, string buffers, lists, file IO. */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1   /* st_mtimespec/st_ctimespec under _POSIX_C_SOURCE */
+#endif
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0600  /* GetFileInformationByHandleEx / FileBasicInfo */
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "common.h"
 
@@ -807,16 +813,23 @@ void hash_file_fast_release(void) {
 
 bool file_signature(const char *path, FileSig *out) {
 #if defined(_WIN32)
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return false;
-    ULARGE_INTEGER sz, wt;
-    sz.LowPart = d.nFileSizeLow; sz.HighPart = d.nFileSizeHigh;
-    wt.LowPart = d.ftLastWriteTime.dwLowDateTime;
-    wt.HighPart = d.ftLastWriteTime.dwHighDateTime;
-    out->size = sz.QuadPart;
-    out->mtime_ns = wt.QuadPart * 100ull;
-    out->ctime_ns = out->mtime_ns;
-    out->inode = 0;
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION bh;
+    FILE_BASIC_INFO bi;
+    BOOL have_bh = GetFileInformationByHandle(h, &bh);
+    BOOL have_bi = GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi);
+    CloseHandle(h);
+    if (!have_bh) return false;
+    out->size = ((uint64_t)bh.nFileSizeHigh << 32) | bh.nFileSizeLow;
+    out->mtime_ns = (((uint64_t)bh.ftLastWriteTime.dwHighDateTime << 32) |
+                     bh.ftLastWriteTime.dwLowDateTime) * 100ull;
+    /* ChangeTime is the Windows equivalent of POSIX ctime; it moves when the
+     * file content or metadata changes and is not reset by SetFileTime. */
+    out->ctime_ns = have_bi ? (uint64_t)bi.ChangeTime.QuadPart * 100ull : out->mtime_ns;
+    out->inode = ((uint64_t)bh.nFileIndexHigh << 32) | bh.nFileIndexLow;
     return true;
 #else
     struct stat st;
@@ -874,16 +887,23 @@ void hash_file_fast_release(void) {}
 
 bool file_signature(const char *path, FileSig *out) {
 #if defined(_WIN32)
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &d)) return false;
-    ULARGE_INTEGER sz, wt;
-    sz.LowPart = d.nFileSizeLow; sz.HighPart = d.nFileSizeHigh;
-    wt.LowPart = d.ftLastWriteTime.dwLowDateTime;
-    wt.HighPart = d.ftLastWriteTime.dwHighDateTime;
-    out->size = sz.QuadPart;
-    out->mtime_ns = wt.QuadPart * 100ull;
-    out->ctime_ns = out->mtime_ns;
-    out->inode = 0;
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION bh;
+    FILE_BASIC_INFO bi;
+    BOOL have_bh = GetFileInformationByHandle(h, &bh);
+    BOOL have_bi = GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi);
+    CloseHandle(h);
+    if (!have_bh) return false;
+    out->size = ((uint64_t)bh.nFileSizeHigh << 32) | bh.nFileSizeLow;
+    out->mtime_ns = (((uint64_t)bh.ftLastWriteTime.dwHighDateTime << 32) |
+                     bh.ftLastWriteTime.dwLowDateTime) * 100ull;
+    /* ChangeTime is the Windows equivalent of POSIX ctime; it moves when the
+     * file content or metadata changes and is not reset by SetFileTime. */
+    out->ctime_ns = have_bi ? (uint64_t)bi.ChangeTime.QuadPart * 100ull : out->mtime_ns;
+    out->inode = ((uint64_t)bh.nFileIndexHigh << 32) | bh.nFileIndexLow;
     return true;
 #else
     struct stat st;
