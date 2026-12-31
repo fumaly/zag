@@ -341,9 +341,17 @@ static void mv_run(MvWorker *w) {
 }
 
 #if defined(_WIN32)
-static DWORD WINAPI mv_thread(LPVOID arg) { mv_run((MvWorker *)arg); return 0; }
+static DWORD WINAPI mv_thread(LPVOID arg) {
+    mv_run((MvWorker *)arg);
+    hash_file_fast_release();
+    return 0;
+}
 #else
-static void *mv_thread(void *arg) { mv_run((MvWorker *)arg); return NULL; }
+static void *mv_thread(void *arg) {
+    mv_run((MvWorker *)arg);
+    hash_file_fast_release();
+    return NULL;
+}
 #endif
 
 typedef struct MvResult { bool all_match; uint64_t bytes; } MvResult;

@@ -98,6 +98,7 @@ static void test_invalid(void) {
     TokList *t = lex_source(a, "bad.zag", "let x = @;", 11, d);
     UT_CHECK(diag_error_count(d) >= 1);
     (void)t;
+    arena_destroy(a);
 }
 
 int main(void) {

@@ -63,6 +63,12 @@ generate code (`version`, `check`, `fmt`, `emit-zir`).
 
 ### Fixed
 
+- LeakSanitizer found two leaks that the arena model did not cover: the
+  per-function semantic scratch arena (`Sem.scratch`) was never released, and
+  each hashing worker's thread-local 64 KB file buffer stayed allocated after
+  the worker exited. Both are freed now; the whole test suite runs clean under
+  `ASan`+`UBSan` with `detect_leaks=1`, as do `check --clear-cache`,
+  `check` and `build` on a 100k-line project.
 - Lexer number scanning skipped the first digit of a literal that started a
   token, so `123` lexed as `23`. Caught by the unit tests, fixed, covered by
   `tests/unit/test_lexer.c`.

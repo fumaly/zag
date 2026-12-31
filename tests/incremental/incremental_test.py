@@ -139,6 +139,31 @@ def main():
         else:
             check(False, "cache directory contains objects")
 
+        # A torn write (valid prefix, truncated tail) must be detected too.
+        # Entries are written in place without a temporary file, so a short
+        # file is the realistic crash artifact.
+        rc, out = run(["check", "--stats", main_zag], proj)
+        check(rc == 0, "cache rebuilt after corruption")
+        objs = []
+        for base, _, files in os.walk(cache):
+            for f in files:
+                objs.append(os.path.join(base, f))
+        for obj in objs:
+            with open(obj, "rb") as f:
+                data = f.read()
+            with open(obj, "wb") as f:
+                f.write(data[: len(data) // 2])
+        rc, out = run(["check", "--stats", main_zag], proj)
+        st = stats(out)
+        check(rc == 0, "truncated cache still checks successfully")
+        check(st.get("corrupt", 0) >= 1 or st.get("parsed", 0) >= 1,
+              "truncated cache entries are detected and recomputed")
+        rc, out = run(["check", "--stats", main_zag], proj)
+        st = stats(out)
+        check(rc == 0, "check succeeds after truncated entries are rewritten")
+        check(st.get("manifest", 0) == 1,
+              "rewritten entries restore the no-op manifest hit")
+
         # A cache-key change (ownership mode) must not reuse the other mode's entries.
         rc, out = run(["check", "--no-ownership", "--stats", main_zag], proj)
         st = stats(out)

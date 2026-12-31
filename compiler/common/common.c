@@ -625,30 +625,37 @@ int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *ou
 #include <unistd.h>
 #include <errno.h>
 
+static _Thread_local unsigned char *g_hash_buf;
+static _Thread_local size_t g_hash_cap;
+
+void hash_file_fast_release(void) {
+    free(g_hash_buf);
+    g_hash_buf = NULL;
+    g_hash_cap = 0;
+}
+
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
     /* Reads until EOF instead of stat-ing first: one less syscall per file,
      * which matters when a warm check hashes thousands of small sources. The
      * buffer is thread-local and reused, so repeated calls do not allocate. */
-    static _Thread_local unsigned char *buf;
-    static _Thread_local size_t cap;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    if (cap < 65536) {
-        unsigned char *nb = (unsigned char *)realloc(buf, 65536);
+    if (g_hash_cap < 65536) {
+        unsigned char *nb = (unsigned char *)realloc(g_hash_buf, 65536);
         if (!nb) { close(fd); return -1; }
-        buf = nb;
-        cap = 65536;
+        g_hash_buf = nb;
+        g_hash_cap = 65536;
     }
     size_t off = 0;
     for (;;) {
-        if (off == cap) {
-            size_t ncap = cap * 2;
-            unsigned char *nb = (unsigned char *)realloc(buf, ncap);
+        if (off == g_hash_cap) {
+            size_t ncap = g_hash_cap * 2;
+            unsigned char *nb = (unsigned char *)realloc(g_hash_buf, ncap);
             if (!nb) { close(fd); return -1; }
-            buf = nb;
-            cap = ncap;
+            g_hash_buf = nb;
+            g_hash_cap = ncap;
         }
-        ssize_t got = read(fd, buf + off, cap - off);
+        ssize_t got = read(fd, g_hash_buf + off, g_hash_cap - off);
         if (got < 0) {
             if (errno == EINTR) continue;
             close(fd);
@@ -658,11 +665,13 @@ int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
         off += (size_t)got;
     }
     close(fd);
-    *out_hash = zag_hash64(buf, off);
+    *out_hash = zag_hash64(g_hash_buf, off);
     if (out_size) *out_size = off;
     return 0;
 }
 #else
+void hash_file_fast_release(void) {}
+
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;

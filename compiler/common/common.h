@@ -240,6 +240,9 @@ void *ptrlist_pop(PtrList *l);
 int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *out_len);
 /* Reads and hashes a file without retaining its contents (thread-safe). */
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size);
+/* Releases the calling thread's reusable hashing buffer. Call it from a
+ * hashing worker before it exits so the buffer does not outlive the work. */
+void hash_file_fast_release(void);
 int write_entire_file(const char *path, const char *data, size_t len);
 int file_exists(const char *path);
 int dir_exists(const char *path);
