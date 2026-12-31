@@ -25,6 +25,9 @@ typedef struct CheckOutcome {
     double total_ms;
     double hash_ms;
     double load_ms;
+    double lex_ms;          /* part of load_ms */
+    double parse_ms;         /* part of load_ms */
+    double module_ms;        /* part of load_ms: module build, resolution */
     double body_ms;
     double write_ms;
     double fallback_ms;

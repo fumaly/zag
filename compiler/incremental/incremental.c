@@ -183,8 +183,12 @@ static Program *parse_source(Inc *in, const char *path, const char *modname,
     /* Tokens are temporary: lex into a private arena and free it after the
      * AST has copied everything it keeps (identifiers are interned). */
     Arena *ta = arena_create();
+    double t0 = now_ms();
     TokList *toks = lex_source(ta, path, src, len, in->diag);
+    double t1 = now_ms();
     Program *prog = parse_tokens(in->arena, toks, path, modname, in->diag);
+    in->out->lex_ms += t1 - t0;
+    in->out->parse_ms += now_ms() - t1;
     arena_destroy(ta);
     return prog;
 }
@@ -568,7 +572,9 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     m->parsed = true;
     m->prog = prog;
     in->out->stats.parsed++;
+    double t_mod = now_ms();
     Module *mod = make_module(in, prog, name, path, is_root);
+    in->out->module_ms += now_ms() - t_mod;
     m->mod = mod;
     m->imports = mod->imports;
     m->nimports = mod->nimports;
@@ -610,7 +616,9 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
         sem_resolve_module(in->sem, mod);
     }
 
+    double t_hash = now_ms();
     cache_interface_hashes(in->arena, mod, &m->iface_bytes_hash, &m->iface_hash);
+    in->out->module_ms += now_ms() - t_hash;
     m->interface_ok = true;
     m->body_valid = false;
     in->out->stats.body_misses++;

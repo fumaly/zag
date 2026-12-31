@@ -430,9 +430,10 @@ static void print_check_report(const CheckOutcome *out) {
     printf("memory: peak RSS %.1f MB, arena %.1f MB (%llu chunks, %llu allocations)\n",
            (double)zag_rss_peak_kb() / 1024.0, (double)zag_perf.alloc_bytes / (1024.0 * 1024.0),
            (unsigned long long)zag_perf.chunks, (unsigned long long)zag_perf.allocs);
-    printf("timings: total %.2f ms (hash %.2f, load %.2f, body %.2f, write %.2f, fallback %.2f)\n",
-           out->total_ms, out->hash_ms, out->load_ms, out->body_ms, out->write_ms,
-           out->fallback_ms);
+    printf("timings: total %.2f ms (hash %.2f, load %.2f [lex %.2f, parse %.2f, "
+           "module %.2f], body %.2f, write %.2f, fallback %.2f)\n",
+           out->total_ms, out->hash_ms, out->load_ms, out->lex_ms, out->parse_ms,
+           out->module_ms, out->body_ms, out->write_ms, out->fallback_ms);
 }
 
 static int cmd_check(int argc, char **argv) {

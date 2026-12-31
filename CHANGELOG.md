@@ -59,7 +59,8 @@ generate code (`version`, `check`, `fmt`, `emit-zir`).
   (lex, parse, resolve, zir, llvm ir, llvm opt, object emit, link), peak RSS,
   arena bytes, chunk and allocation counts, and the executable size.
 - `zag check --stats` reports peak RSS and arena usage next to the cache
-  counters and phase timings.
+  counters and phase timings, and splits the load phase into `lex`, `parse`
+  and `module` so the front end can be read stage by stage.
 
 ### Fixed
 

@@ -57,7 +57,7 @@ manifest no-op hits: 0
 source bytes hashed: 1720324
 incremental: yes
 memory: peak RSS 2.9 MB, arena 12.4 MB (48 chunks, 61042 allocations)
-timings: total 17.24 ms (hash 15.90, load 0.82, body 0.10, write 0.42, fallback 0.00)
+timings: total 17.24 ms (hash 15.90, load 0.82 [lex 0.41, parse 0.33, module 0.08], body 0.10, write 0.42, fallback 0.00)
 ```
 
 `arena` is the total number of bytes handed out by the compiler's arenas
@@ -81,9 +81,11 @@ memory: peak RSS 41.2 MB, arena 0.4 MB (3 chunks, 2198 allocations)
 executable: /tmp/hello (18432 bytes)
 ```
 
-`fallback` is the time spent in a full recheck after the incremental path
-detected an inconsistency; `incremental: no` means a full check produced the
-result.
+`load` is the module load phase and is split into `lex`, `parse` and
+`module` (module construction, registration, import resolution and interface
+hashing). `fallback` is the time spent in a full recheck after the incremental
+path detected an inconsistency; `incremental: no` means a full check produced
+the result.
 
 `--why` prints one decision per module, for example:
 
