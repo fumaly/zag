@@ -225,7 +225,9 @@ Build      CMake Release (-O2)
 
 - No comparison against other language compilers is reported here: only the C
   toolchain, because that is what Zag's own link step uses and it can be
-  measured identically on this machine.
+  measured identically on this machine. Blood is not installed on the
+  reference machine and no Blood numbers are claimed; a comparison would need
+  the Blood toolchain and equivalent source, on the same hardware.
 - Windows and macOS are not benchmarked; the reference environment runs Linux.
 - Runtime benchmarks cover arithmetic, calls, arrays, strings and allocation.
   File IO and multi-threaded runtimes are not part of the language yet.
