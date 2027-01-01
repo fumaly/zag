@@ -1,0 +1,552 @@
+// Zag lexer, written in Zag.
+//
+// This is the first component of the Stage 1 self-hosting compiler. It is
+// compiled by the Stage 0 C compiler and checked for equivalence against the
+// C lexer by tests/differential/lexer_diff.py.
+//
+// Token kinds are integer constants that mirror compiler/lexer/lexer.h:
+//   0 EOF, 1 IDENT, 2 INT, 3 FLOAT, 4 STRING,
+//   5 fn, 6 let, 7 mut, 8 struct, 9 return, 10 if, 11 else, 12 while,
+//   13 for, 14 in, 15 break, 16 continue, 17 defer, 18 unsafe, 19 import,
+//   20 as, 21 extern, 22 true, 23 false,
+//   24 ( 25 ) 26 { 27 } 28 [ 29 ] 30 , 31 ; 32 :,
+//   33 ->, 34 ., 35 .., 36 &, 37 +, 38 -, 39 *, 40 /, 41 %,
+//   42 =, 43 ==, 44 !=, 45 <, 46 >, 47 <=, 48 >=, 49 &&, 50 ||, 51 !,
+//   52 |, 53 ^, 54 ~, 55 <<, 56 >>, 57 +=, 58 -=, 59 *=, 60 /=, 61 %=,
+//   62 INVALID.
+//
+// Diagnostic codes (also mirrored by the differential reference):
+//   1 unterminated block comment, 2 unterminated string (EOF),
+//   3 newline in string, 4 invalid \x escape, 5 escape at EOF,
+//   6 unknown escape, 7 no digits after base prefix,
+//   8 fraction/exponent in non-decimal literal, 9 integer overflow,
+//   10 unrecognized character.
+//
+// Limitations of this first port: numeric literal values and decoded string
+// bytes are not materialized; the differential test compares token kinds,
+// source positions, source text and diagnostics. Those values are the next
+// porting step.
+
+import strings;
+
+struct ZToken {
+    kind: i32,
+    line: i32,
+    col: i32,
+    text: str
+}
+
+struct TokVec {
+    data: *mut ZToken,
+    len: usize,
+    cap: usize
+}
+
+struct ZDiag {
+    code: i32,
+    line: i32,
+    col: i32
+}
+
+struct DiagVec {
+    data: *mut ZDiag,
+    len: usize,
+    cap: usize
+}
+
+struct Lexer {
+    src: str,
+    pos: usize,
+    line: i32,
+    line_start: usize
+}
+
+struct LexResult {
+    toks: TokVec,
+    diags: DiagVec
+}
+
+fn tokvec_new() -> TokVec {
+    return TokVec { data: alloc(ZToken, 16), len: 0, cap: 16 };
+}
+
+fn tokvec_push(v: TokVec, t: ZToken) -> TokVec {
+    mut out = v;
+    if out.len == out.cap {
+        let ncap = out.cap * 2;
+        let nd = alloc(ZToken, ncap);
+        unsafe {
+            for i in 0..out.len {
+                nd[i] = out.data[i];
+            }
+        }
+        free(out.data);
+        out.data = nd;
+        out.cap = ncap;
+    }
+    unsafe {
+        out.data[out.len] = t;
+    }
+    out.len = out.len + 1;
+    return out;
+}
+
+fn diagvec_new() -> DiagVec {
+    return DiagVec { data: alloc(ZDiag, 8), len: 0, cap: 8 };
+}
+
+fn diagvec_push(v: DiagVec, d: ZDiag) -> DiagVec {
+    mut out = v;
+    if out.len == out.cap {
+        let ncap = out.cap * 2;
+        let nd = alloc(ZDiag, ncap);
+        unsafe {
+            for i in 0..out.len {
+                nd[i] = out.data[i];
+            }
+        }
+        free(out.data);
+        out.data = nd;
+        out.cap = ncap;
+    }
+    unsafe {
+        out.data[out.len] = d;
+    }
+    out.len = out.len + 1;
+    return out;
+}
+
+fn token_at(v: TokVec, i: usize) -> ZToken {
+    unsafe {
+        return v.data[i];
+    }
+}
+
+fn diag_at(v: DiagVec, i: usize) -> ZDiag {
+    unsafe {
+        return v.data[i];
+    }
+}
+
+fn byte_at(s: str, i: usize) -> u8 {
+    return strings.byte_at(s, i);
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_ident_start(c: u8) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95;
+}
+
+fn is_ident_char(c: u8) -> bool {
+    return is_ident_start(c) || is_digit(c);
+}
+
+fn hexval(c: u8) -> i32 {
+    if c >= 48 && c <= 57 {
+        return (c - 48) as i32;
+    }
+    if c >= 97 && c <= 102 {
+        return (c - 87) as i32;
+    }
+    if c >= 65 && c <= 70 {
+        return (c - 55) as i32;
+    }
+    return -1;
+}
+
+fn keyword_kind(s: str) -> i32 {
+    if s == "fn" { return 5; }
+    if s == "let" { return 6; }
+    if s == "mut" { return 7; }
+    if s == "struct" { return 8; }
+    if s == "return" { return 9; }
+    if s == "if" { return 10; }
+    if s == "else" { return 11; }
+    if s == "while" { return 12; }
+    if s == "for" { return 13; }
+    if s == "in" { return 14; }
+    if s == "break" { return 15; }
+    if s == "continue" { return 16; }
+    if s == "defer" { return 17; }
+    if s == "unsafe" { return 18; }
+    if s == "import" { return 19; }
+    if s == "as" { return 20; }
+    if s == "extern" { return 21; }
+    if s == "true" { return 22; }
+    if s == "false" { return 23; }
+    return 1;
+}
+
+fn peek(lx: *mut Lexer, off: usize) -> u8 {
+    unsafe {
+        return byte_at((*lx).src, (*lx).pos + off);
+    }
+}
+
+fn at_end(lx: *mut Lexer) -> bool {
+    unsafe {
+        return (*lx).pos >= len((*lx).src);
+    }
+}
+
+fn advance(lx: *mut Lexer) -> u8 {
+    unsafe {
+        let c = byte_at((*lx).src, (*lx).pos);
+        (*lx).pos = (*lx).pos + 1;
+        if c == 10 {
+            (*lx).line = (*lx).line + 1;
+            (*lx).line_start = (*lx).pos;
+        }
+        return c;
+    }
+}
+
+fn cur_col(lx: *mut Lexer) -> i32 {
+    unsafe {
+        return ((*lx).pos - (*lx).line_start + 1) as i32;
+    }
+}
+
+fn prev_col(lx: *mut Lexer) -> i32 {
+    unsafe {
+        return ((*lx).pos - 1 - (*lx).line_start + 1) as i32;
+    }
+}
+
+fn cur_line(lx: *mut Lexer) -> i32 {
+    unsafe {
+        return (*lx).line;
+    }
+}
+
+fn cur_pos(lx: *mut Lexer) -> usize {
+    unsafe {
+        return (*lx).pos;
+    }
+}
+
+fn src_of(lx: *mut Lexer) -> str {
+    unsafe {
+        return (*lx).src;
+    }
+}
+
+fn slice_at(lx: *mut Lexer, start: usize, end: usize) -> str {
+    unsafe {
+        return (*lx).src[start..end];
+    }
+}
+
+fn add_diag(d: DiagVec, code: i32, line: i32, col: i32) -> DiagVec {
+    return diagvec_push(d, ZDiag { code: code, line: line, col: col });
+}
+
+fn skip_trivia(lx: *mut Lexer, mut d: DiagVec) -> DiagVec {
+    while true {
+        if at_end(lx) { return d; }
+        let c = peek(lx, 0);
+        if c == 32 || c == 9 || c == 13 || c == 10 || c == 11 || c == 12 {
+            advance(lx);
+            continue;
+        }
+        if c == 47 && peek(lx, 1) == 47 {
+            advance(lx);
+            advance(lx);
+            while !at_end(lx) && peek(lx, 0) != 10 {
+                advance(lx);
+            }
+            continue;
+        }
+        if c == 47 && peek(lx, 1) == 42 {
+            let line = cur_line(lx);
+            let col = cur_col(lx);
+            advance(lx);
+            advance(lx);
+            mut closed = false;
+            while !at_end(lx) {
+                if peek(lx, 0) == 42 && peek(lx, 1) == 47 {
+                    advance(lx);
+                    advance(lx);
+                    closed = true;
+                    break;
+                }
+                advance(lx);
+            }
+            if !closed {
+                d = add_diag(d, 1, cur_line(lx), prev_col(lx));
+            }
+            continue;
+        }
+        return d;
+    }
+    return d;
+}
+
+fn lex_ident(lx: *mut Lexer, start: usize, line: i32, col: i32) -> ZToken {
+    while !at_end(lx) && is_ident_char(peek(lx, 0)) {
+        advance(lx);
+    }
+    let end = cur_pos(lx);
+    let text = slice_at(lx, start, end);
+    return ZToken { kind: keyword_kind(text), line: line, col: col, text: text };
+}
+
+fn lex_number(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVec, mut d: DiagVec) -> LexResult {
+    let first = byte_at(src_of(lx), start);
+    mut is_float = false;
+    mut base = 10;
+    mut bad_base = false;
+    if peek(lx, 0) == 120 || peek(lx, 0) == 88 {
+        base = 16;
+        advance(lx);
+    } else if peek(lx, 0) == 98 || peek(lx, 0) == 66 {
+        base = 2;
+        advance(lx);
+    } else if peek(lx, 0) == 111 || peek(lx, 0) == 79 {
+        base = 8;
+        advance(lx);
+    }
+    mut ndigits: i32 = 0;
+    mut value: u64 = 0;
+    if is_digit(first) {
+        ndigits = 1;
+        value = (first - 48) as u64;
+    }
+    mut overflow = false;
+    mut stopped = false;
+    while true {
+        let c = peek(lx, 0);
+        mut dgt: i32 = -1;
+        if is_digit(c) {
+            dgt = (c - 48) as i32;
+        } else if base == 16 && hexval(c) >= 0 {
+            dgt = hexval(c);
+        } else if c == 95 {
+            advance(lx);
+            continue;
+        } else {
+            break;
+        }
+        if dgt < base && !stopped {
+            if value > (18446744073709551615 - (dgt as u64)) / (base as u64) {
+                overflow = true;
+            } else {
+                value = value * (base as u64) + (dgt as u64);
+            }
+        } else {
+            stopped = true;
+        }
+        ndigits = ndigits + 1;
+        advance(lx);
+    }
+    if ndigits == 0 && base != 10 {
+        bad_base = true;
+        d = add_diag(d, 7, line, col);
+    }
+    if overflow {
+        d = add_diag(d, 9, line, col);
+    }
+    if base == 10 {
+        if peek(lx, 0) == 46 && is_digit(peek(lx, 1)) {
+            is_float = true;
+            advance(lx);
+            while is_digit(peek(lx, 0)) || peek(lx, 0) == 95 {
+                advance(lx);
+            }
+        }
+        if peek(lx, 0) == 101 || peek(lx, 0) == 69 {
+            let c1 = peek(lx, 1);
+            mut exp_ok = is_digit(c1);
+            if (c1 == 43 || c1 == 45) && is_digit(peek(lx, 2)) {
+                exp_ok = true;
+            }
+            if exp_ok {
+                is_float = true;
+                advance(lx);
+                if peek(lx, 0) == 43 || peek(lx, 0) == 45 {
+                    advance(lx);
+                }
+                while is_digit(peek(lx, 0)) || peek(lx, 0) == 95 {
+                    advance(lx);
+                }
+            }
+        }
+    } else if peek(lx, 0) == 46 || peek(lx, 0) == 101 || peek(lx, 0) == 69 {
+        d = add_diag(d, 8, line, cur_col(lx));
+    }
+    let end = cur_pos(lx);
+    let text = slice_at(lx, start, end);
+    mut kind = 2;
+    if is_float {
+        kind = 3;
+    }
+    if bad_base {
+        kind = 62;
+    }
+    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text });
+    return LexResult { toks: toks, diags: d };
+}
+
+fn lex_string(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVec, mut d: DiagVec) -> LexResult {
+    while true {
+        if at_end(lx) {
+            d = add_diag(d, 2, line, prev_col(lx));
+            break;
+        }
+        let c = peek(lx, 0);
+        if c == 10 {
+            d = add_diag(d, 3, line, prev_col(lx));
+            break;
+        }
+        advance(lx);
+        if c == 34 {
+            break;
+        }
+        if c == 92 {
+            if at_end(lx) {
+                d = add_diag(d, 5, line, cur_col(lx));
+                advance(lx);   /* Stage 0 consumes the sentinel before EOF */
+                return LexResult { toks: toks, diags: d };
+            }
+            let e = peek(lx, 0);
+            advance(lx);
+            if e == 120 {
+                let h1 = hexval(peek(lx, 0));
+                advance(lx);
+                let h2 = hexval(peek(lx, 0));
+                advance(lx);
+                if h1 < 0 || h2 < 0 {
+                    d = add_diag(d, 4, line, prev_col(lx));
+                }
+            } else if !(e == 110 || e == 116 || e == 114 || e == 48 || e == 92 || e == 34 || e == 39) {
+                d = add_diag(d, 6, line, prev_col(lx));
+            }
+        }
+    }
+    let end = cur_pos(lx);
+    let text = slice_at(lx, start, end);
+    let kind = 4;
+    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text });
+    return LexResult { toks: toks, diags: d };
+}
+
+fn lex_op(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVec, mut d: DiagVec) -> LexResult {
+    let c = peek(lx, 0);
+    let c1 = peek(lx, 1);
+    advance(lx);
+    mut kind = 62;
+    if c == 40 { kind = 24; }
+    else if c == 41 { kind = 25; }
+    else if c == 123 { kind = 26; }
+    else if c == 125 { kind = 27; }
+    else if c == 91 { kind = 28; }
+    else if c == 93 { kind = 29; }
+    else if c == 44 { kind = 30; }
+    else if c == 59 { kind = 31; }
+    else if c == 58 { kind = 32; }
+    else if c == 46 {
+        if c1 == 46 { advance(lx); kind = 35; }
+        else { kind = 34; }
+    }
+    else if c == 38 {
+        if c1 == 38 { advance(lx); kind = 49; }
+        else { kind = 36; }
+    }
+    else if c == 43 {
+        if c1 == 61 { advance(lx); kind = 57; }
+        else { kind = 37; }
+    }
+    else if c == 45 {
+        if c1 == 62 { advance(lx); kind = 33; }
+        else if c1 == 61 { advance(lx); kind = 58; }
+        else { kind = 38; }
+    }
+    else if c == 42 {
+        if c1 == 61 { advance(lx); kind = 59; }
+        else { kind = 39; }
+    }
+    else if c == 47 {
+        if c1 == 61 { advance(lx); kind = 60; }
+        else { kind = 40; }
+    }
+    else if c == 37 {
+        if c1 == 61 { advance(lx); kind = 61; }
+        else { kind = 41; }
+    }
+    else if c == 61 {
+        if c1 == 61 { advance(lx); kind = 43; }
+        else { kind = 42; }
+    }
+    else if c == 33 {
+        if c1 == 61 { advance(lx); kind = 44; }
+        else { kind = 51; }
+    }
+    else if c == 60 {
+        if c1 == 61 { advance(lx); kind = 47; }
+        else if c1 == 60 { advance(lx); kind = 55; }
+        else { kind = 45; }
+    }
+    else if c == 62 {
+        if c1 == 61 { advance(lx); kind = 48; }
+        else if c1 == 62 { advance(lx); kind = 56; }
+        else { kind = 46; }
+    }
+    else if c == 124 {
+        if c1 == 124 { advance(lx); kind = 50; }
+        else { kind = 52; }
+    }
+    else if c == 94 { kind = 53; }
+    else if c == 126 { kind = 54; }
+    if kind == 62 {
+        if c >= 128 {
+            d = add_diag(d, 11, line, col);
+        } else {
+            d = add_diag(d, 10, line, col);
+        }
+        return LexResult { toks: toks, diags: d };
+    }
+    let end = cur_pos(lx);
+    let text = slice_at(lx, start, end);
+    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text });
+    return LexResult { toks: toks, diags: d };
+}
+
+fn lex(src: str) -> LexResult {
+    mut lx = Lexer { src: src, pos: 0, line: 1, line_start: 0 };
+    mut toks = tokvec_new();
+    mut d = diagvec_new();
+    while true {
+        d = skip_trivia(&mut lx, d);
+        if at_end(&mut lx) {
+            let line = cur_line(&mut lx);
+            let col = cur_col(&mut lx);
+            toks = tokvec_push(toks, ZToken { kind: 0, line: line, col: col, text: "" });
+            break;
+        }
+        let start = cur_pos(&mut lx);
+        let line = cur_line(&mut lx);
+        let col = cur_col(&mut lx);
+        let c = peek(&mut lx, 0);
+        if is_ident_start(c) {
+            toks = tokvec_push(toks, lex_ident(&mut lx, start, line, col));
+        } else if is_digit(c) || (c == 46 && is_digit(peek(&mut lx, 1))) {
+            advance(&mut lx);
+            let r = lex_number(&mut lx, start, line, col, toks, d);
+            toks = r.toks;
+            d = r.diags;
+        } else if c == 34 {
+            advance(&mut lx);
+            let r = lex_string(&mut lx, start, line, col, toks, d);
+            toks = r.toks;
+            d = r.diags;
+        } else {
+            let r = lex_op(&mut lx, start, line, col, toks, d);
+            toks = r.toks;
+            d = r.diags;
+        }
+    }
+    return LexResult { toks: toks, diags: d };
+}

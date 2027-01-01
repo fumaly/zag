@@ -115,6 +115,9 @@ void zag_perf_reset(void);
 double zag_perf_now_ms(void);
 /* Adds `ms` to a stage. */
 void zag_perf_add(ZagStage s, double ms);
+/* Returns free heap pages to the OS where the allocator supports it
+ * (glibc malloc_trim). Used after releasing large scratch arenas. */
+void heap_trim(void);
 /* Peak resident set size of this process in kilobytes (0 if unknown). */
 long zag_rss_peak_kb(void);
 /* Current resident set size in kilobytes (0 if unknown). */
@@ -127,6 +130,8 @@ const char *zag_stage_name(ZagStage s);
 
 /* Fast, deterministic 64-bit hash (xxhash-style; not cryptographic). */
 uint64_t zag_hash64(const void *data, size_t len);
+/* Faster for short, length-known keys (identifiers, symbol and path names). */
+uint64_t zag_hash_name(const char *s, size_t n);
 uint64_t zag_hash_mix(uint64_t h, uint64_t v);
 
 /* ------------------------------------------------------------------ */
@@ -237,7 +242,27 @@ void *ptrlist_pop(PtrList *l);
 
 /* Reads an entire file. Returns 0 on success. The buffer is allocated from
  * `arena` and always NUL-terminated (the NUL is not part of `len`). */
+/* Cheap identity of a file used by the incremental cache's warm path:
+ * size, modification/change time in nanoseconds and inode number. When all
+ * fields match the recorded values the file is assumed unchanged and need not
+ * be read; ZAG_STRICT_HASH=1 disables that shortcut. */
+typedef struct FileSig {
+    uint64_t size;
+    uint64_t mtime_ns;
+    uint64_t ctime_ns;
+    uint64_t inode;
+} FileSig;
+
 int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *out_len);
+/* Reads a file in one pass and hashes the bytes as they arrive. `sig` (when
+ * non-NULL) receives the file identity from the same fstat. */
+int read_entire_file_hashed(Arena *arena, const char *path, char **out_data,
+                            size_t *out_len, uint64_t *out_hash, FileSig *sig);
+bool file_signature(const char *path, FileSig *out);
+static inline bool file_sig_eq(const FileSig *a, const FileSig *b) {
+    return a->size == b->size && a->mtime_ns == b->mtime_ns &&
+           a->ctime_ns == b->ctime_ns && a->inode == b->inode;
+}
 /* Reads and hashes a file without retaining its contents (thread-safe). */
 int hash_file_fast(const char *path, uint64_t *out_hash, size_t *out_size);
 /* Releases the calling thread's reusable hashing buffer. Call it from a

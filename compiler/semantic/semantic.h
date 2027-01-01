@@ -43,6 +43,7 @@ typedef struct Sem {
 
     /* per-function analysis state */
     FnDecl *cur_fn;
+    const char *cur_module;   /* module whose body is being checked (NULL=root) */
     Scope *scope;
     bool in_unsafe;
     int loop_depth;

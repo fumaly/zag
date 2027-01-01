@@ -23,7 +23,7 @@
 #include "../modules/modules.h"
 #include "../semantic/semantic.h"
 
-#define ZAG_CACHE_FORMAT 4
+#define ZAG_CACHE_FORMAT 5
 
 typedef struct CacheStats {
     uint64_t lookups;
@@ -96,6 +96,10 @@ bool cache_materialize(CacheDB *db, CacheEntry *e, Module *m, Sem *s);
 uint64_t cache_interface_hash(Arena *arena, Module *m);
 void cache_interface_hashes(Arena *arena, Module *m, uint64_t *bytes_hash,
                             uint64_t *merkle_hash);
+/* Encodes the canonical interface into `out` (arena-backed) and returns the
+ * hash of those bytes. Callers that write an entry can keep the bytes instead
+ * of encoding the same interface twice. */
+uint64_t cache_encode_interface(Arena *arena, Module *m, StrBuf *out);
 /* Merkle half of the interface hash when the canonical interface bytes are
  * already hashed (an entry stores that value, so loading need not re-encode). */
 uint64_t cache_merkle_hash(Arena *arena, Module *m, uint64_t bytes_hash);
@@ -105,9 +109,12 @@ uint64_t cache_body_fingerprint(uint64_t content_hash, uint64_t iface_hash,
 
 /* Writes (atomically) an entry for `m`. Body diagnostics are recorded when
  * body_valid is true. Returns true on success. */
+/* `iface`/`iface_len`/`iface_bytes_hash` may be supplied when the caller has
+ * already encoded the interface; pass NULL/0 to encode it here. */
 bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
                  bool body_capped, DiagEntry *diags, size_t ndiags,
-                 uint64_t context_hash);
+                 uint64_t context_hash, const char *iface, size_t iface_len,
+                 uint64_t iface_bytes_hash);
 
 /* ---- whole-program manifest -------------------------------------- */
 /* The manifest records every source file of the last complete check and its
@@ -118,6 +125,7 @@ typedef struct ManifestMod {
     const char *path;
     uint64_t content_hash;
     uint64_t iface_bytes_hash;
+    FileSig sig;            /* warm-path identity of the source file */
     uint32_t diag_start;
     uint32_t diag_count;
     char **imports;

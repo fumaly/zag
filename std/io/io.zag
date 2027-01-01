@@ -2,3 +2,4 @@
 
 extern fn write(s: str) -> void;
 extern fn read_line() -> str;
+extern fn read_all() -> str;

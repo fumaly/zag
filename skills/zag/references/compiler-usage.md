@@ -6,7 +6,7 @@
 command -v zag && zag version
 ```
 
-Typical output: `Zag v0.0.4 (LLVM 19.1.1)`.
+Typical output: `Zag v0.0.5 (LLVM 19.1.1)`.
 
 If `zag` is missing and the Zag source tree is available:
 

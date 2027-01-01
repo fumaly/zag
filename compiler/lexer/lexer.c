@@ -12,7 +12,8 @@ typedef struct {
     size_t len;
     size_t pos;
     const char *file;
-    int line, col;
+    int line;
+    size_t line_start;   /* offset of the first byte of the current line */
     Arena *arena;
     Diag *diag;
 } Lexer;
@@ -21,17 +22,22 @@ static char peek(Lexer *lx) { return lx->pos < lx->len ? lx->src[lx->pos] : '\0'
 static char peek2(Lexer *lx) { return lx->pos + 1 < lx->len ? lx->src[lx->pos + 1] : '\0'; }
 static bool at_end(Lexer *lx) { return lx->pos >= lx->len; }
 
+/* Columns are derived from the byte offset instead of maintained per
+ * character: only token starts and diagnostics need them, while a large
+ * source has tens of millions of characters. */
 static char advance(Lexer *lx) {
     char c = lx->src[lx->pos++];
-    if (c == '\n') { lx->line++; lx->col = 1; } else { lx->col++; }
+    if (c == '\n') { lx->line++; lx->line_start = lx->pos; }
     return c;
 }
 
-static Loc here(Lexer *lx) { return loc_make(lx->file, lx->line, lx->col); }
+static Loc here(Lexer *lx) {
+    return loc_make(lx->file, lx->line, (int)(lx->pos - lx->line_start + 1));
+}
 static Loc prev_loc(Lexer *lx) {
     /* location of the last consumed character */
-    int col = lx->col - 1;
-    if (col < 1) col = 1;
+    size_t p = lx->pos ? lx->pos - 1 : 0;
+    int col = p >= lx->line_start ? (int)(p - lx->line_start + 1) : 1;
     return loc_make(lx->file, lx->line, col);
 }
 
@@ -141,30 +147,32 @@ static int hexval(char c) {
 static void skip_trivia(Lexer *lx) {
     const char *s = lx->src;
     size_t n = lx->len, i = lx->pos;
-    int line = lx->line, col = lx->col;
+    int line = lx->line;
+    size_t line_start = lx->line_start;
     for (;;) {
         while (i < n) {
             char c = s[i];
-            if (c == ' ') { i++; col++; }
-            else if (c == '\n') { i++; line++; col = 1; }
-            else if (c == '\t' || c == '\r') { i++; col++; }
+            if (c == ' ') { i++; }
+            else if (c == '\n') { i++; line++; line_start = i; }
+            else if (c == '\t' || c == '\r' || c == '\v' || c == '\f') { i++; }
             else break;
         }
         if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
-            i += 2; col += 2;
-            while (i < n && s[i] != '\n') { i++; col++; }
+            i += 2;
+            while (i < n && s[i] != '\n') i++;
             continue;
         }
         if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
-            i += 2; col += 2;
+            i += 2;
             bool closed = false;
             while (i < n) {
                 if (i + 1 < n && s[i] == '*' && s[i + 1] == '/') {
-                    i += 2; col += 2; closed = true; break;
+                    i += 2; closed = true; break;
                 }
-                if (s[i] == '\n') { i++; line++; col = 1; } else { i++; col++; }
+                if (s[i] == '\n') { i++; line++; line_start = i; }
+                else i++;
             }
-            lx->pos = i; lx->line = line; lx->col = col;
+            lx->pos = i; lx->line = line; lx->line_start = line_start;
             if (!closed) {
                 diag_error(lx->diag, prev_loc(lx), "unterminated block comment");
                 return;
@@ -175,7 +183,7 @@ static void skip_trivia(Lexer *lx) {
     }
     lx->pos = i;
     lx->line = line;
-    lx->col = col;
+    lx->line_start = line_start;
 }
 
 
@@ -279,6 +287,7 @@ static void lex_number(Lexer *lx, TokList *out) {
 
 static void lex_string(Lexer *lx, TokList *out) {
     Loc start = prev_loc(lx); /* the opening quote was consumed by the caller */
+    size_t quote_pos = lx->pos - 1;
     StrBuf sb; sb_init(&sb, lx->arena);
     for (;;) {
         char c = peek(lx);
@@ -327,12 +336,12 @@ static void lex_string(Lexer *lx, TokList *out) {
     Token t;
     t.kind = TOK_STRING;
     t.loc = start;
-    t.v.str.val = NULL;
-    t.v.str.len = 0;
-    t.v.str.val = arena_strdup(lx->arena, sb_cstr(&sb));
-    t.v.str.len = (uint32_t)sb.len;
-    t.text = &lx->src[start.col > 0 ? 0 : 0];
-    t.text_len = 0;
+    sb_cstr(&sb);             /* NUL-terminate; the arena keeps the buffer */
+    t.v.sval = sb.data ? sb.data : (char *)"";
+    t.text_len = (uint32_t)sb.len;
+    /* Keep the raw source slice (including quotes) so tools can compare
+     * tokens without re-scanning; `text_len` stays the decoded length. */
+    t.text = &lx->src[quote_pos];
     toklist_push(out, lx->arena, &t);
 }
 
@@ -344,7 +353,7 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
     lx->pos = 0;
     lx->file = filename;
     lx->line = 1;
-    lx->col = 1;
+    lx->line_start = 0;
     lx->arena = arena;
     lx->diag = diag;
 
@@ -375,7 +384,6 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
             while (lx->pos < lx->len && is_ident_char(lx->src[lx->pos])) lx->pos++;
             const char *begin = &lx->src[bidx];
             size_t nlen = lx->pos - bidx;
-            lx->col += (int)nlen;
 
             Token t;
             t.loc = start;
@@ -405,6 +413,7 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
         t.text_len = 0;
         t.v.ival = 0;
         t.kind = TOK_INVALID;
+        size_t tok_start = lx->pos;
 
         switch (c) {
         case '(': advance(lx); t.kind = TOK_LPAREN; break;
@@ -495,6 +504,8 @@ TokList *lex_source(Arena *arena, const char *filename, const char *src, size_t 
             continue; /* skip invalid token */
         }
         }
+        t.text = &lx->src[tok_start];
+        t.text_len = (uint32_t)(lx->pos - tok_start);
         toklist_push(out, arena, &t);
     }
     return out;

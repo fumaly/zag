@@ -1,0 +1,35 @@
+// Differential driver for the Zag-written lexer.
+//
+// Reads a source file from stdin and writes one record per token followed by
+// one record per diagnostic, all as tab-free integer lines:
+//   token: kind, line, col, text_len, text
+//   diag:  100 + code, line, col, 0, ""
+// tests/differential/lexer_diff.py compares this stream with the C lexer's.
+
+import io;
+import lexer;
+
+fn main() -> i32 {
+    let src = io.read_all();
+    let r = lexer.lex(src);
+    for i in 0..r.toks.len {
+        let t = lexer.token_at(r.toks, i);
+        print(t.kind);
+        print(t.line);
+        print(t.col);
+        print(len(t.text));
+        print(t.text);
+    }
+    for i in 0..r.diags.len {
+        let d = lexer.diag_at(r.diags, i);
+        print(d.code + 100);
+        print(d.line);
+        print(d.col);
+        print(0);
+        print("");
+    }
+    free(r.toks.data);
+    free(r.diags.data);
+    free(src);
+    return 0;
+}
