@@ -14,15 +14,21 @@
 /* Scopes and variable symbols                                          */
 /* ------------------------------------------------------------------ */
 
+/* Scopes are searched linearly over the variables declared in each one.
+ * Names are interned by the parser, so the common case is a pointer compare
+ * with no hashing and no strlen; a scope only falls back to a hash table once
+ * it holds SCOPE_LINEAR_MAX variables, which keeps pathological functions with
+ * hundreds of locals from degrading to a quadratic scan. */
+#define SCOPE_LINEAR_MAX 24
+
 typedef struct Scope {
-    StrMap map;                 /* name -> VarSym* (same scope only) */
     PtrList vars;               /* VarSym* declared in this scope (scratch) */
+    StrMap map;                 /* built once vars.count exceeds SCOPE_LINEAR_MAX */
     struct Scope *parent;
 } Scope;
 
 static Scope *scope_push(Sem *s) {
     Scope *sc = (Scope *)arena_calloc(s->arena, sizeof(Scope));
-    strmap_init(&sc->map, s->scratch ? s->scratch : s->arena);
     ptrlist_init(&sc->vars, s->scratch ? s->scratch : s->arena);
     sc->parent = s->scope;
     s->scope = sc;
@@ -35,18 +41,27 @@ static Scope *scope_pop(Sem *s) {
     return sc;
 }
 
+static VarSym *scope_find_here(Scope *sc, const char *name) {
+    if (sc->map.cap)
+        return (VarSym *)strmap_get_cstr(&sc->map, name);
+    for (size_t i = 0; i < sc->vars.count; i++) {
+        VarSym *v = (VarSym *)sc->vars.items[i];
+        if (v->name == name || strcmp(v->name, name) == 0) return v;
+    }
+    return NULL;
+}
+
 static VarSym *scope_find_local(Scope *sc, const char *name) {
-    while (sc) {
-        VarSym *v = (VarSym *)strmap_get_cstr(&sc->map, name);
+    for (; sc; sc = sc->parent) {
+        VarSym *v = scope_find_here(sc, name);
         if (v) return v;
-        sc = sc->parent;
     }
     return NULL;
 }
 
 static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Loc loc, bool is_param) {
     /* duplicate declaration in the SAME scope */
-    VarSym *prev = (VarSym *)strmap_get_cstr(&s->scope->map, name);
+    VarSym *prev = scope_find_here(s->scope, name);
     if (prev) {
         diag_error(s->diag, loc, "duplicate declaration of '%s' in the same scope", name);
         diag_hint(s->diag, "first declared at %s:%d:%d",
@@ -60,7 +75,15 @@ static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Lo
     v->is_param = is_param;
     v->loc = loc;
     ptrlist_push(&s->scope->vars, v);
-    strmap_put(&s->scope->map, name, strlen(name), v);
+    if (s->scope->map.cap) {
+        strmap_put(&s->scope->map, name, strlen(name), v);
+    } else if (s->scope->vars.count > SCOPE_LINEAR_MAX) {
+        strmap_init(&s->scope->map, s->scratch ? s->scratch : s->arena);
+        for (size_t i = 0; i < s->scope->vars.count; i++) {
+            VarSym *w = (VarSym *)s->scope->vars.items[i];
+            strmap_put(&s->scope->map, w->name, strlen(w->name), w);
+        }
+    }
     return v;
 }
 
@@ -415,8 +438,6 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
         if (!strcmp(name, "alloc")) { e->builtin = BI_ALLOC;  return check_builtin_call(s, e, BI_ALLOC); }
         if (!strcmp(name, "free"))  { e->builtin = BI_FREE;   return check_builtin_call(s, e, BI_FREE); }
 
-        /* shadowed by a local variable? variables cannot be called */
-        VarSym *shadow = scope_find_local(s->scope, name);
         FnDecl *fd = sem_find_fn(s, name);
         /* Inside an imported module, unqualified calls resolve against that
          * module first; names of other modules stay reachable qualified. */
@@ -427,6 +448,9 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
         }
         if (!fd) {
             diag_error(s->diag, e->loc, "unknown function '%s'", name);
+            /* walked only on the error path: every call would otherwise scan
+             * the whole scope chain to build a hint it usually never prints */
+            VarSym *shadow = scope_find_local(s->scope, name);
             if (shadow)
                 diag_hint(s->diag, "'%s' names a local variable here", name);
             else
