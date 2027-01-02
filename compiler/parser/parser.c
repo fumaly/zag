@@ -117,6 +117,19 @@ static Type *parse_type(Parser *p) {
     if (t->kind == TOK_IDENT) {
         advance(p);
         char *name = intern_text(p, t->text, t->text_len);
+        /* qualified type name `module.Type`: resolved by qualified name in
+         * semantic analysis, exactly like a local struct name */
+        if (check(p, TOK_DOT) && check2(p, TOK_IDENT)) {
+            advance(p); /* '.' */
+            Token *nt = advance(p);
+            Type *q = (Type *)arena_calloc(p->arena, sizeof(Type));
+            q->kind = TY_STRUCT;
+            q->sdecl = NULL;
+            q->name_hint = arena_sprintf(p->arena, "%s.%s", name,
+                                         intern_text(p, nt->text, nt->text_len));
+            q->loc_hint = t->loc;
+            return q;
+        }
         Type *prim = type_from_name(p->arena, name);
         if (prim) return prim;
         /* named (struct) type; resolved during semantic analysis */

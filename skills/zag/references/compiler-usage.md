@@ -6,7 +6,7 @@
 command -v zag && zag version
 ```
 
-Typical output: `Zag v0.0.5 (LLVM 19.1.1)`.
+Typical output: `Zag v0.0.6 (LLVM 19.1.1)`.
 
 If `zag` is missing and the Zag source tree is available:
 
@@ -39,8 +39,12 @@ driver (`cc`); override with `ZAG_CC`.
 | `zag test [dir]` | run `.zag` + `.zag.out` integration tests |
 
 Useful flags for `check`: `--no-cache`, `--clear-cache`, `--stats`,
-`--timings`, `--why`, `--jobs N`, `--cache-dir DIR`, `--no-ownership`.
-`check --stats` also reports peak RSS and arena bytes.
+`--timings`, `--why`, `--jobs N`, `--cache-dir DIR`, `--no-ownership`,
+`--fast-memory` and `--low-memory`. `check --stats` also reports peak RSS and
+arena bytes. `--low-memory` (the default since v0.0.6) parses each module body
+only while that module is being checked, which halves peak memory;
+`--fast-memory` keeps every body in memory and is only useful when one process
+re-checks the same modules.
 
 Useful flags for `build`: `-O0`..`-O3`, `--release` (=-O2), `-o name`,
 `--out-dir DIR`, `--target TRIPLE`, `--emit-llvm`, `--emit-obj`, and
@@ -104,6 +108,8 @@ zag: out of memory: allocation of 1048576 bytes failed   (exit 70)
 - A function body edit: only that module is rechecked.
 - A public signature or struct layout change: dependents are rechecked.
 - `--clear-cache` starts cold; `--no-cache` disables reads and writes.
+- The cache is a manifest plus 64 shard files (`s000.zic` ... `s063.zic`) that
+  hold packed entries; deleting the directory is always safe.
 
 `--stats` prints hits and misses, `--timings` phase times, `--why` the decision
 for each module. Caches are per project directory and safe to delete.

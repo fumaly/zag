@@ -4,6 +4,148 @@ All notable changes to the Zag language and compiler are documented here.
 Zag uses a sequential three-component version scheme (v0.0.1, v0.0.2, ...);
 the final component increments every release and the scheme never jumps.
 
+## v0.0.6 — 2027-01-02
+
+Performance and self-hosting release. The C11 compiler stays Stage 0 and keeps
+the LLVM C API backend. The parser is now written in Zag, the front end is
+faster and uses about half the memory, and the incremental cache no longer
+creates one file per module.
+
+Headline, same machine and scripts: at 1 M lines a cold `zag check` fell from
+519 ms / 259 MB to 362 ms / 118 MB (−30 % time, −54 % peak RSS); at 3.6 M lines
+from 2150 ms / 1054 MB to 1477 ms / 477 MB (−31 % time, −55 % peak RSS). Warm
+no-op checks and body edits are unchanged within noise (13.9 ms each at 1 M
+lines).
+
+### Self-hosting
+
+- Ported the parser to Zag: `compiler/selfhost/parser.zag` (1,275 lines) covers
+  the full grammar — imports, function and struct declarations, parameters and
+  return types, `let`/`var`, arrays and array literals, if/else/while/for,
+  return/break/continue, calls, field access, indexing, casts, struct literals,
+  unary and binary operators with precedence, and every literal form — plus
+  parser diagnostics and error recovery.
+- Added `compiler/selfhost/ast.zag`: an index-addressed node pool (`i32` node
+  handles, children in a separate array, `(koff, nkids)` ranges, source
+  positions per node, one `pool_free`) with a deterministic dump format.
+- Added `compiler/selfhost/parser_driver.zag` and
+  `tests/differential/ast_ref.c`: the Zag parser and the C parser now emit the
+  same normalized AST plus the same diagnostic stream.
+- Added `tests/differential/parser_diff.py`: corpus, 33 hand-written edge cases
+  and deterministic fuzz inputs; compares AST shape, diagnostics, positions and
+  recovery. Result: 3045/3045 inputs identical with `--fuzz 3000` (88 in CTest).
+- Reorganised the Stage 1 sources to `compiler/selfhost/{lexer,ast,parser,
+  lexer_driver,parser_driver}.zag`; `scripts/bootstrap.sh` now builds both Zag
+  drivers with Stage 0 and runs both differential suites.
+- The lexer differential suite: 3032/3032 inputs identical with `--fuzz 3000`
+  (95 in CTest).
+- Still no Stage 2 and no self-hosting claim: checking, ZIR, code generation,
+  linking and the CLI run in C.
+
+### Language
+
+- Struct names are scoped to their module. A module's structs resolve by their
+  unqualified name inside that module, two modules may declare the same struct
+  name, and the qualified form `module.Type` is accepted wherever a type is
+  written (signatures, `let`, `alloc(module.Type, n)`,
+  `memory.size_of(module.Type)`). Previously a duplicate struct name across
+  modules was a hard error, which made a multi-module front end impossible.
+- Struct types are encoded by qualified name in cached interfaces, so two
+  modules with the same struct name no longer produce identical interface
+  hashes.
+- Fixed a crash: a field access on a named type that failed to resolve now
+  reports `unresolved struct type` instead of dereferencing a null struct
+  declaration.
+- No other language or standard-library change; every v0.0.5 program checks and
+  builds unchanged.
+
+### Compiler speed
+
+- Cache writes are sharded: entries are buffered per shard and 64 shard files
+  (`s000.zic` … `s063.zic`) are rewritten once per run instead of one file per
+  module. The write phase at 3.6 M lines fell from 553 ms to 98 ms, and at 1 M
+  lines from 129 ms to 24 ms. Lookups read only the entry range they need from
+  a per-shard index built once per run.
+- Parsing is two-phase by default: pass one parses declarations and records
+  where each body starts, pass two re-lexes one module at a time and parses
+  only that module's bodies, releasing the arena immediately. The second lex
+  pass is cheaper than holding every body AST.
+- Variable lookup in semantic analysis searches scopes linearly over the
+  interned names already stored for the ownership pass (pointer compare first)
+  and builds a hash table only for scopes with more than 24 variables;
+  call-site shadow hints are computed lazily.
+- The per-module lexer arena is rewound instead of created and destroyed, and
+  the incremental driver reuses one scratch arena for per-module file reads.
+- `zag check --stats` reports invalidations separately from rebuilds:
+  `invalidations: N (own source changed A, dependents of changed interfaces B),
+  rebuilt M`. A private body edit reports `A=1, B=0`; a public interface change
+  reports `A=0, B=<dependents>`; a warm no-op reports zeros. The incremental
+  test suite asserts all three.
+- `read_entire_file_hashed` accepts a null hash out-parameter, so callers that
+  do not need the digest no longer pay for it.
+
+### Memory
+
+- Peak RSS at 3.6 M lines cold: 1054 MB → 477 MB (−55 %); at 1 M lines
+  259 MB → 118 MB (−54 %); at 100k lines 27 MB → 13 MB. Memory per line of
+  source is now 0.48 KB at 1 M lines and 0.79 KB at 3.6 M.
+- `--low-memory` behaviour is the default. `--fast-memory` restores the
+  single-pass parser; on the reference machine it is not faster (370 ms versus
+  367 ms at 1 M lines, 1527 versus 1443 ms at 3.6 M) and uses about twice the
+  peak RSS (238 versus 118 MB, 987 versus 477 MB), so it exists for callers
+  that re-check modules in one process, not for speed.
+- Warm no-op checks cost 10–11 MB instead of 12–13 MB: the shard index
+  replaces one cached file per module.
+- On-disk cache is bounded: at most 64 shards, each compacted once it grows
+  past 8 MiB.
+
+### Runtime
+
+- No code-generation change. Runtime benchmarks are at parity with v0.0.5
+  within measurement resolution: integer 43 ms, float 37, `fib(32)` 8, calls 2,
+  arrays 13, strings 3, alloc 11; C at `-O2` on the same machine is 53, 37, 5,
+  2, 13, 2, 9. Hello-world executable size is unchanged at 18,568 bytes.
+
+### Testing
+
+- New `zag_selfhost_parser` CTest suite (differential parser test) and the
+  extended `zag_integration` suite now includes module struct namespacing with
+  duplicate `Item` definitions, qualified `let` annotations, `alloc` and
+  `memory.size_of`.
+- Full suite: 12 CTest tests, all passing in Release and Debug.
+- ASan/UBSan clean on the unit tests, both differential drivers and the
+  integration suite; `check` on the 100k-line project is clean under ASan.
+  The ASan-built C references are also clean on 400 random inputs each, and the
+  differential suites ran at `--fuzz 3000` (3032 and 3045 inputs identical).
+- Standard-library discovery no longer depends on the binary's location: when
+  `ZAG_STD_DIR` is unset and the exe-relative candidates miss, the compiler
+  walks up from the root source file looking for a tree with `core/core.zag`.
+
+### Fixed (Zag lexer, found by differential fuzzing)
+
+- An unterminated block comment that reaches EOF exactly at a line start
+  reported column 0 instead of column 1; `prev_col` now clamps to the line
+  start the way Stage 0 does.
+- Diagnostics raised inside a string that spans lines through `\` + newline
+  (`unknown escape`, `unterminated string`) reported the string's first line
+  instead of the line the error is on. `lex_string` now reports the current
+  line, matching Stage 0.
+- A truncated `\x` escape at EOF (`"\x`, `"\x4`) consumed one byte past the
+  source and aborted the driver with `invalid slice bounds: [0..5]`. The token
+  text is now clamped to the source length and the two diagnostics Stage 0
+  emits are produced; the input is a regression case in both suites.
+- Stage 0 behaviour is unchanged in all three cases; only the Zag lexer moved.
+  The fixes are covered by `block_comment_eof_line`, `string_escape_newline`
+  and `truncated_hex_escape` in `tests/differential/{lexer,parser}_diff.py`.
+
+### Compatibility
+
+- Cache format bumped from 5 to 6; older caches are ignored and rebuilt
+  automatically. Source compatibility is unchanged, with the exception that a
+  program that relied on duplicate struct names being rejected now compiles.
+- `--low-memory` and `--fast-memory` both accepted; the default changed.
+- Cold-path memory is 55 % lower; warm-path memory is 2 MB lower.
+
 ## v0.0.5 — 2026-12-31
 
 Performance and bootstrap release. The C11 compiler stays Stage 0 and keeps

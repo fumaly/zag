@@ -42,7 +42,30 @@ static char *exe_dir(Arena *arena) {
     return NULL;
 }
 
-const char *mod_find_std_dir(Arena *arena) {
+/* A std tree is identified by core/core.zag, so an unrelated directory that
+ * happens to be called `std` is never picked up. */
+static bool is_std_tree(Arena *arena, const char *dir) {
+    return file_exists(path_join(arena, path_join(arena, dir, "core"), "core.zag")) != 0;
+}
+
+/* Walks up from the root source file so an in-tree project finds <repo>/std
+ * even when the compiler binary lives outside the source tree. */
+static const char *find_std_upward(Arena *arena, const char *start_dir) {
+    if (!start_dir || !start_dir[0]) return NULL;
+    char *dir = arena_strdup(arena, start_dir);
+    for (int depth = 0; depth < 16; depth++) {
+        char *cand = path_join(arena, dir, "std");
+        if (is_std_tree(arena, cand)) return cand;
+        char *parent = path_dirname(arena, dir);
+        if (!parent || !parent[0] || !strcmp(parent, dir) || !strcmp(parent, ".")) return NULL;
+        dir = parent;
+    }
+    return NULL;
+}
+
+const char *mod_find_std_dir(Arena *arena) { return mod_find_std_dir_for(arena, NULL); }
+
+const char *mod_find_std_dir_for(Arena *arena, const char *main_file) {
     const char *env = getenv("ZAG_STD_DIR");
     if (env && env[0] && dir_exists(env)) return env;
 
@@ -58,8 +81,9 @@ const char *mod_find_std_dir(Arena *arena) {
     };
     for (size_t i = 0; i < 5; i++) {
         char *p = path_join(arena, exed, candidates[i]);
-        if (dir_exists(p)) return p;
+        if (is_std_tree(arena, p)) return p;
     }
+    if (main_file) return find_std_upward(arena, path_dirname(arena, main_file));
     return NULL;
 }
 
@@ -69,10 +93,8 @@ ModuleLoader *mod_loader_create(Arena *arena, Diag *diag, const char *main_file)
     ml->diag = diag;
     strmap_init(&ml->loaded_map, arena);
     strmap_init(&ml->loading_map, arena);
-    ml->std_dir = (char *)mod_find_std_dir(arena);
-    if (main_file) {
-        ml->main_dir = path_dirname(arena, main_file);
-    }
+    if (main_file) ml->main_dir = path_dirname(arena, main_file);
+    ml->std_dir = (char *)mod_find_std_dir_for(arena, main_file);
     return ml;
 }
 

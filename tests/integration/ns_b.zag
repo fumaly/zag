@@ -1,0 +1,12 @@
+// helper module for module_structs.zag: a different `Item`, ns_b.Item
+struct Item {
+    s: str
+}
+
+fn make(s: str) -> Item {
+    return Item { s: s };
+}
+
+fn size(it: Item) -> i32 {
+    return len(it.s) as i32;
+}

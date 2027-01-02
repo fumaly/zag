@@ -1,0 +1,122 @@
+// parser_driver.zag - differential driver for the Zag-written parser.
+//
+// Reads a source file from stdin and writes the same normalized stream that
+// tests/differential/ast_ref.c produces with the Stage 0 C front end:
+//
+//   <AST dump, see ast.zag>
+//   lexdiag, kind, line, col, message, hint, lexdiagend   (per lexer diag)
+//   diag, kind, line, col, message, hint, diagend          (per parser diag)
+//
+// One field per line, so no value has to be formatted onto a shared line.
+// tests/differential/parser_diff.py compares the two streams line by line.
+
+import io;
+import strings;
+import lexer;
+import ast;
+import parser;
+
+fn kind_name(k: i32) -> str {
+    if k == 1 {
+        return "warning";
+    }
+    if k == 2 {
+        return "note";
+    }
+    return "error";
+}
+
+fn put_esc(s: str) {
+    let hex = "0123456789abcdef";
+    for i in 0..len(s) {
+        let c = strings.byte_at(s, i);
+        if c > 32 && c < 127 && c != 92 {
+            io.write(s[i..i + 1]);
+        } else {
+            io.write("\\x");
+            let hi = (c / 16) as usize;
+            let lo = (c % 16) as usize;
+            io.write(hex[hi..hi + 1]);
+            io.write(hex[lo..lo + 1]);
+        }
+    }
+    io.write("\n");
+}
+
+fn put_i64(v: i64) {
+    if v < 0 {
+        io.write("-");
+        put_i64(-v);
+        return;
+    }
+    let digits = "0123456789";
+    mut div: i64 = 1;
+    while v / div >= 10 {
+        div = div * 10;
+    }
+    mut rest = v;
+    while div > 0 {
+        let d = (rest / div) as usize;
+        io.write(digits[d..d + 1]);
+        rest = rest % div;
+        div = div / 10;
+    }
+}
+
+fn put_int_line(v: i64) {
+    put_i64(v);
+    io.write("\n");
+}
+
+fn main() -> i32 {
+    let src = io.read_all();
+    let r = lexer.lex(src);
+
+    let poolp = alloc(ast.Pool, 1);
+    unsafe {
+        poolp[0] = ast.pool_new();
+    }
+    let pp = alloc(parser.P, 1);
+    unsafe {
+        pp[0] = parser.parser_new(r.toks, poolp, parser.diagvec_new());
+    }
+    let root = parser.parse_program(pp);
+    ast.dump_tree(poolp, root);
+
+    for i in 0..r.diags.len {
+        let d = lexer.diag_at(r.diags, i);
+        mut kind = 0;
+        if d.code == 9 {
+            kind = 1;   // integer overflow is a warning in the reference lexer
+        }
+        io.write("lexdiag\n");
+        io.write(kind_name(kind));
+        io.write("\n");
+        put_int_line(d.line as i64);
+        put_int_line(d.col as i64);
+        io.write("lexdiagend\n");
+    }
+
+    unsafe {
+        let nd = (*pp).diags.len;
+        for i in 0..nd {
+            let d = parser.diag_at((*pp).diags, i);
+            io.write("diag\n");
+            io.write(kind_name(d.kind));
+            io.write("\n");
+            put_int_line(d.line as i64);
+            put_int_line(d.col as i64);
+            put_esc(d.msg);
+            put_esc(d.hint);
+            io.write("diagend\n");
+        }
+        free((*pp).diags.data);
+    }
+    ast.pool_free(poolp);
+    free(pp);
+    free(poolp);
+    free(src);
+    free(r.toks.data);
+    free(r.diags.data);
+    return 0;
+}

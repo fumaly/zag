@@ -51,6 +51,8 @@ typedef struct CacheStats {
     uint64_t body_misses;
     uint64_t manifest_hits;
     uint64_t local_hits;
+    uint64_t invalidated_self;  /* module re-checked because its own source changed */
+    uint64_t invalidated_deps;  /* module re-checked because a dependency changed */
 } CacheStats;
 
 typedef struct CacheEntry {

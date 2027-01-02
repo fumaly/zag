@@ -1,0 +1,1275 @@
+// parser.zag - the Zag-written (Stage 1) recursive-descent parser.
+//
+// A faithful port of compiler/parser/parser.c: the same grammar, the same
+// error messages, the same source positions and the same error recovery, so
+// that tests/differential/parser_diff.py can require both front ends to emit
+// identical normalized AST dumps for every input. It is compiled by the Stage 0
+// C compiler, which stays the trusted implementation and the one `zag build`
+// uses.
+//
+// Two structural notes, both forced by current Zag (see
+// docs/language/syntax.md, limitations):
+//
+//  * Zag has no forward declarations, so mutually recursive descent functions
+//    cannot be written as separate functions. Expression parsing is therefore
+//    one function (`parse_expr_prec`) covering prefix, postfix and binary
+//    levels, and statement parsing is one function (`parse_stmt`) whose `ctx`
+//    parameter distinguishes "parse a statement" (ctx == "") from "parse a
+//    block, reporting this context in diagnostics" (ctx != "").
+//  * Zag has no module-level constants, so token kinds are the integers
+//    documented at the top of lexer.zag and repeated in `tok_name`.
+//
+// Diagnostics own their message strings for the lifetime of the run; the
+// driver releases the diagnostic vector as a whole.
+
+import strings;
+import io;
+import lexer;
+import ast;
+
+struct Diag {
+    kind: i32,   // 0 error, 1 warning, 2 note
+    line: i32,
+    col: i32,
+    msg: str,
+    hint: str
+}
+
+struct DiagVec {
+    data: *mut Diag,
+    len: usize,
+    cap: usize
+}
+
+struct P {
+    toks: lexer.TokVec,
+    pos: usize,
+    pool: *mut ast.Pool,
+    diags: DiagVec,
+    no_struct_lit: bool
+}
+
+fn diagvec_new() -> DiagVec {
+    return DiagVec { data: alloc(Diag, 8), len: 0, cap: 8 };
+}
+
+fn diagvec_push(v: DiagVec, d: Diag) -> DiagVec {
+    unsafe {
+        mut out = v;
+        if out.len == out.cap {
+            let ncap = out.cap * 2;
+            let nd = alloc(Diag, ncap);
+            for i in 0..out.len {
+                nd[i] = out.data[i];
+            }
+            free(out.data);
+            out.data = nd;
+            out.cap = ncap;
+        }
+        out.data[out.len] = d;
+        out.len = out.len + 1;
+        return out;
+    }
+}
+
+fn diag_at(v: DiagVec, i: usize) -> Diag {
+    unsafe {
+        return v.data[i];
+    }
+}
+
+fn parser_new(toks: lexer.TokVec, pool: *mut ast.Pool, diags: DiagVec) -> P {
+    return P {
+        toks: toks,
+        pos: 0,
+        pool: pool,
+        diags: diags,
+        no_struct_lit: false
+    };
+}
+
+// ------------------------------------------------------------------
+// token access
+// ------------------------------------------------------------------
+
+fn cur(p: *mut P) -> lexer.ZToken {
+    unsafe {
+        return lexer.token_at((*p).toks, (*p).pos);
+    }
+}
+
+fn cur_kind(p: *mut P) -> i32 {
+    unsafe {
+        return lexer.token_at((*p).toks, (*p).pos).kind;
+    }
+}
+
+fn at_eof(p: *mut P) -> bool {
+    unsafe {
+        return (*p).pos >= (*p).toks.len || lexer.token_at((*p).toks, (*p).pos).kind == 0;
+    }
+}
+
+fn advance(p: *mut P) {
+    unsafe {
+        (*p).pos = (*p).pos + 1;
+    }
+}
+
+fn check(p: *mut P, k: i32) -> bool {
+    return cur_kind(p) == k;
+}
+
+fn check2(p: *mut P, k: i32) -> bool {
+    unsafe {
+        if (*p).pos + 1 >= (*p).toks.len {
+            return false;
+        }
+        return lexer.token_at((*p).toks, (*p).pos + 1).kind == k;
+    }
+}
+
+fn match(p: *mut P, k: i32) -> bool {
+    unsafe {
+        if (*p).pos < (*p).toks.len && lexer.token_at((*p).toks, (*p).pos).kind == k {
+            (*p).pos = (*p).pos + 1;
+            return true;
+        }
+        return false;
+    }
+}
+
+fn tok_name(k: i32) -> str {
+    if k == 0 { return "end of file"; }
+    if k == 1 { return "identifier"; }
+    if k == 2 { return "integer literal"; }
+    if k == 3 { return "float literal"; }
+    if k == 4 { return "string literal"; }
+    if k == 5 { return "'fn'"; }
+    if k == 6 { return "'let'"; }
+    if k == 7 { return "'mut'"; }
+    if k == 8 { return "'struct'"; }
+    if k == 9 { return "'return'"; }
+    if k == 10 { return "'if'"; }
+    if k == 11 { return "'else'"; }
+    if k == 12 { return "'while'"; }
+    if k == 13 { return "'for'"; }
+    if k == 14 { return "'in'"; }
+    if k == 15 { return "'break'"; }
+    if k == 16 { return "'continue'"; }
+    if k == 17 { return "'defer'"; }
+    if k == 18 { return "'unsafe'"; }
+    if k == 19 { return "'import'"; }
+    if k == 20 { return "'as'"; }
+    if k == 21 { return "'extern'"; }
+    if k == 22 { return "'true'"; }
+    if k == 23 { return "'false'"; }
+    if k == 24 { return "'('"; }
+    if k == 25 { return "')'"; }
+    if k == 26 { return "'{'"; }
+    if k == 27 { return "'}'"; }
+    if k == 28 { return "'['"; }
+    if k == 29 { return "']'"; }
+    if k == 30 { return "','"; }
+    if k == 31 { return "';'"; }
+    if k == 32 { return "':'"; }
+    if k == 33 { return "'->'"; }
+    if k == 34 { return "'.'"; }
+    if k == 35 { return "'..'"; }
+    if k == 36 { return "'&'"; }
+    if k == 37 { return "'+'"; }
+    if k == 38 { return "'-'"; }
+    if k == 39 { return "'*'"; }
+    if k == 40 { return "'/'"; }
+    if k == 41 { return "'%'"; }
+    if k == 42 { return "'='"; }
+    if k == 43 { return "'=='"; }
+    if k == 44 { return "'!='"; }
+    if k == 45 { return "'<'"; }
+    if k == 46 { return "'>'"; }
+    if k == 47 { return "'<='"; }
+    if k == 48 { return "'>='"; }
+    if k == 49 { return "'&&'"; }
+    if k == 50 { return "'||'"; }
+    if k == 51 { return "'!'"; }
+    if k == 52 { return "'|'"; }
+    if k == 53 { return "'^'"; }
+    if k == 54 { return "'~'"; }
+    if k == 55 { return "'<<'"; }
+    if k == 56 { return "'>>'"; }
+    if k == 57 { return "'+='"; }
+    if k == 58 { return "'-='"; }
+    if k == 59 { return "'*='"; }
+    if k == 60 { return "'/='"; }
+    if k == 61 { return "'%='"; }
+    return "invalid token";
+}
+
+// ------------------------------------------------------------------
+// diagnostics
+// ------------------------------------------------------------------
+
+fn report(p: *mut P, kind: i32, line: i32, col: i32, msg: str) {
+    unsafe {
+        (*p).diags = diagvec_push((*p).diags, Diag {
+            kind: kind, line: line, col: col, msg: msg, hint: ""
+        });
+    }
+}
+
+fn error_at(p: *mut P, line: i32, col: i32, msg: str) {
+    report(p, 0, line, col, msg);
+}
+
+// Attaches a hint to the most recent diagnostic.
+fn hint_last(p: *mut P, hint: str) {
+    unsafe {
+        if (*p).diags.len == 0 {
+            return;
+        }
+        let i = (*p).diags.len - 1;
+        mut d = (*p).diags.data[i];
+        d.hint = hint;
+        (*p).diags.data[i] = d;
+    }
+}
+
+// Error recovery: skip tokens until one of the stop kinds (0 = unused slot).
+fn sync(p: *mut P, s0: i32, s1: i32, s2: i32, s3: i32) {
+    unsafe {
+        while !at_eof(p) {
+            let k = cur_kind(p);
+            if k == s0 || k == s1 || k == s2 || k == s3 {
+                return;
+            }
+            (*p).pos = (*p).pos + 1;
+        }
+    }
+}
+
+fn found_msg(prefix: str, k: i32) -> str {
+    let a = strings.concat(prefix, tok_name(k));
+    return a;
+}
+
+// ------------------------------------------------------------------
+// types
+// ------------------------------------------------------------------
+
+fn parse_type(p: *mut P) -> i32 {
+    unsafe {
+        let t = cur(p);
+        if t.kind == 1 {
+            advance(p);
+            // qualified type name `module.Type`: kept as one spelling and
+            // resolved by qualified name in semantic analysis
+            if check(p, 34) && check2(p, 1) {
+                advance(p);   // '.'
+                let nt = cur(p);
+                advance(p);
+                let q = strings.concat(t.text, strings.concat(".", nt.text));
+                return ast.mk_named((*p).pool, "named", t.line, t.col, q);
+            }
+            return ast.mk_named((*p).pool, "named", t.line, t.col, t.text);
+        }
+        if t.kind == 39 {
+            advance(p);
+            mut is_mut = 0;
+            if check(p, 7) {
+                advance(p);
+                is_mut = 1;
+            }
+            let inner = parse_type(p);
+            if inner == 0 {
+                return 0;
+            }
+            let n = ast.mk1((*p).pool, "ptr", t.line, t.col, inner);
+            mut x = ast.node_at((*p).pool, n);
+            x.flag = is_mut;
+            ast.node_store((*p).pool, n, x);
+            return n;
+        }
+        if t.kind == 28 {
+            advance(p);
+            let elem = parse_type(p);
+            if elem == 0 {
+                return 0;
+            }
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col, "expected ';' between array element type and length");
+                return 0;
+            }
+            let len = cur(p);
+            if !match(p, 2) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected array length (integer literal), found ", c.kind));
+                return 0;
+            }
+            if len.num == 0 {
+                error_at(p, len.line, len.col, "array length must be at least 1");
+            }
+            if !match(p, 29) {
+                let c = cur(p);
+                error_at(p, c.line, c.col, found_msg("expected ']' to close array type, found ", c.kind));
+                return 0;
+            }
+            let n = ast.mk1((*p).pool, "array", t.line, t.col, elem);
+            mut x = ast.node_at((*p).pool, n);
+            x.num = len.num;
+            ast.node_store((*p).pool, n, x);
+            return n;
+        }
+        error_at(p, t.line, t.col, found_msg("expected a type, found ", t.kind));
+        return 0;
+    }
+}
+
+// ------------------------------------------------------------------
+// expressions
+//
+// One function for prefix, postfix and binary levels: Zag cannot declare a
+// function before its definition, and these levels are mutually recursive
+// (a parenthesized expression, a call argument and an array element are all
+// full expressions).
+// ------------------------------------------------------------------
+
+fn bin_prec(k: i32) -> i32 {
+    if k == 50 { return 1; }   // ||
+    if k == 49 { return 2; }   // &&
+    if k == 52 { return 3; }   // |
+    if k == 53 { return 4; }   // ^
+    if k == 36 { return 5; }   // &
+    if k == 43 || k == 44 { return 6; }
+    if k == 45 || k == 46 || k == 47 || k == 48 { return 7; }
+    if k == 55 || k == 56 { return 8; }
+    if k == 37 || k == 38 { return 9; }
+    if k == 39 || k == 40 || k == 41 { return 10; }
+    return 0;
+}
+
+fn bin_name(k: i32) -> str {
+    if k == 37 { return "+"; }
+    if k == 38 { return "-"; }
+    if k == 39 { return "*"; }
+    if k == 40 { return "/"; }
+    if k == 41 { return "%"; }
+    if k == 43 { return "=="; }
+    if k == 44 { return "!="; }
+    if k == 45 { return "<"; }
+    if k == 46 { return ">"; }
+    if k == 47 { return "<="; }
+    if k == 48 { return ">="; }
+    if k == 49 { return "&&"; }
+    if k == 50 { return "||"; }
+    if k == 36 { return "&"; }
+    if k == 52 { return "|"; }
+    if k == 53 { return "^"; }
+    if k == 55 { return "<<"; }
+    if k == 56 { return ">>"; }
+    return "+";
+}
+
+fn is_compound_assign(k: i32) -> bool {
+    return k == 57 || k == 58 || k == 59 || k == 60 || k == 61;
+}
+
+fn compound_bin(k: i32) -> i32 {
+    if k == 57 { return 37; }
+    if k == 58 { return 38; }
+    if k == 59 { return 39; }
+    if k == 60 { return 40; }
+    return 41;
+}
+
+fn unary_node(p: *mut P, op: str, line: i32, col: i32, inner: i32) -> i32 {
+    unsafe {
+        let n = ast.mk1((*p).pool, "unary", line, col, inner);
+        mut x = ast.node_at((*p).pool, n);
+        x.name = op;
+        ast.node_store((*p).pool, n, x);
+        return n;
+    }
+}
+
+// Highest precedence level + 1: a prefix operator applies to everything that
+// binds tighter than any binary operator, which is what parse_unary did in the
+// C implementation.
+fn unary_prec() -> i32 {
+    return 11;
+}
+
+fn parse_expr_prec(p: *mut P, min_prec: i32) -> i32 {
+    unsafe {
+        let t = cur(p);
+        mut lhs = 0;
+
+        // ---- prefix ----
+        if t.kind == 38 && check2(p, 2) {
+            advance(p);
+            let num = cur(p);
+            advance(p);
+            let n = ast.mk_num_text((*p).pool, "int", t.line, t.col, num.num, num.text);
+            mut x = ast.node_at((*p).pool, n);
+            x.flag = 1;
+            ast.node_store((*p).pool, n, x);
+            lhs = n;
+        } else if t.kind == 38 && check2(p, 3) {
+            advance(p);
+            let num = cur(p);
+            advance(p);
+            lhs = ast.mk_text((*p).pool, "float", t.line, t.col, num.text);
+        } else if t.kind == 38 {
+            advance(p);
+            let inner = parse_expr_prec(p, unary_prec());
+            if inner == 0 {
+                return 0;
+            }
+            lhs = unary_node(p, "-", t.line, t.col, inner);
+        } else if t.kind == 51 || t.kind == 54 {
+            advance(p);
+            let inner = parse_expr_prec(p, unary_prec());
+            if inner == 0 {
+                return 0;
+            }
+            mut op = "~";
+            if t.kind == 51 {
+                op = "!";
+            }
+            lhs = unary_node(p, op, t.line, t.col, inner);
+        } else if t.kind == 39 {
+            advance(p);
+            let inner = parse_expr_prec(p, unary_prec());
+            if inner == 0 {
+                return 0;
+            }
+            lhs = ast.mk1((*p).pool, "deref", t.line, t.col, inner);
+        } else if t.kind == 36 {
+            advance(p);
+            mut is_mut = 0;
+            if check(p, 7) {
+                advance(p);
+                is_mut = 1;
+            }
+            let inner = parse_expr_prec(p, unary_prec());
+            if inner == 0 {
+                return 0;
+            }
+            let n = ast.mk1((*p).pool, "addr", t.line, t.col, inner);
+            mut x = ast.node_at((*p).pool, n);
+            x.flag = is_mut;
+            ast.node_store((*p).pool, n, x);
+            lhs = n;
+        } else if t.kind == 2 {
+            advance(p);
+            lhs = ast.mk_num_text((*p).pool, "int", t.line, t.col, t.num, t.text);
+        } else if t.kind == 3 {
+            advance(p);
+            lhs = ast.mk_text((*p).pool, "float", t.line, t.col, t.text);
+        } else if t.kind == 4 {
+            advance(p);
+            lhs = ast.mk_text((*p).pool, "string", t.line, t.col, t.text);
+        } else if t.kind == 22 || t.kind == 23 {
+            advance(p);
+            mut flag = 0;
+            if t.kind == 22 {
+                flag = 1;
+            }
+            lhs = ast.mk_flag((*p).pool, "bool", t.line, t.col, flag);
+        } else if t.kind == 1 {
+            advance(p);
+            lhs = ast.mk_named((*p).pool, "ident", t.line, t.col, t.text);
+        } else if t.kind == 24 {
+            advance(p);
+            let inner = parse_expr_prec(p, 1);
+            if !match(p, 25) {
+                let c = cur(p);
+                error_at(p, c.line, c.col, "expected ')' to close parenthesized expression");
+            }
+            lhs = inner;
+        } else if t.kind == 28 {
+            // array literal: [expr, expr, ...] or repeat literal [expr; N]
+            advance(p);
+            let mark = ast.kid_mark((*p).pool);
+            mut first = 0;
+            if !check(p, 29) {
+                first = parse_expr_prec(p, 1);
+                if first != 0 {
+                    ast.kid_add((*p).pool, first);
+                }
+            }
+            if check(p, 31) {
+                advance(p);
+                let len = cur(p);
+                if !match(p, 2) {
+                    error_at(p, len.line, len.col,
+                             found_msg("expected an integer repeat count after ';', found ", len.kind));
+                    return 0;
+                }
+                if len.num == 0 {
+                    error_at(p, len.line, len.col, "array repeat count must be at least 1");
+                }
+                if !match(p, 29) {
+                    let c = cur(p);
+                    error_at(p, c.line, c.col, "expected ']' to close array literal");
+                }
+                if first == 0 {
+                    return 0;
+                }
+                let n = ast.node_new((*p).pool, "arraylit", t.line, t.col);
+                mut x = ast.node_at((*p).pool, n);
+                x.flag = 1;
+                x.num = len.num;
+                ast.node_store((*p).pool, n, x);
+                ast.node_end((*p).pool, n, mark);
+                lhs = n;
+            } else {
+                if first != 0 {
+                    mut more = true;
+                    while more {
+                        if match(p, 30) {
+                            let el = parse_expr_prec(p, 1);
+                            if el != 0 {
+                                ast.kid_add((*p).pool, el);
+                            }
+                        } else {
+                            more = false;
+                        }
+                    }
+                }
+                if !match(p, 29) {
+                    let c = cur(p);
+                    error_at(p, c.line, c.col,
+                             found_msg("expected ']' to close array literal, found ", c.kind));
+                }
+                let n = ast.node_new((*p).pool, "arraylit", t.line, t.col);
+                ast.node_end((*p).pool, n, mark);
+                lhs = n;
+            }
+        } else {
+            error_at(p, t.line, t.col, found_msg("expected an expression, found ", t.kind));
+            return 0;
+        }
+
+        // ---- postfix ----
+        mut looping = true;
+        while looping {
+            let pt = cur(p);
+            if pt.kind == 24 {
+                advance(p);
+                let mark = ast.kid_mark((*p).pool);
+                ast.kid_add((*p).pool, lhs);
+                if !check(p, 25) {
+                    mut more = true;
+                    while more {
+                        let a = parse_expr_prec(p, 1);
+                        if a != 0 {
+                            ast.kid_add((*p).pool, a);
+                        }
+                        if !match(p, 30) {
+                            more = false;
+                        }
+                    }
+                }
+                if !match(p, 25) {
+                    let c = cur(p);
+                    error_at(p, c.line, c.col, "expected ')' to close call arguments");
+                }
+                let c2 = ast.node_new((*p).pool, "call", pt.line, pt.col);
+                ast.node_end((*p).pool, c2, mark);
+                lhs = c2;
+            } else if pt.kind == 28 {
+                advance(p);
+                let idx1 = parse_expr_prec(p, 1);
+                if check(p, 35) {
+                    advance(p);
+                    let idx2 = parse_expr_prec(p, 1);
+                    if !match(p, 29) {
+                        let c = cur(p);
+                        error_at(p, c.line, c.col, "expected ']' to close slice expression");
+                    }
+                    lhs = ast.mk3((*p).pool, "slice", pt.line, pt.col, lhs, idx1, idx2);
+                } else {
+                    if !match(p, 29) {
+                        let c = cur(p);
+                        error_at(p, c.line, c.col, "expected ']' to close index expression");
+                    }
+                    lhs = ast.mk2((*p).pool, "index", pt.line, pt.col, lhs, idx1);
+                }
+            } else if pt.kind == 34 {
+                advance(p);
+                let nm = cur(p);
+                if !match(p, 1) {
+                    error_at(p, nm.line, nm.col,
+                             found_msg("expected a field name after '.', found ", nm.kind));
+                    return lhs;
+                }
+                let f = ast.mk1((*p).pool, "field", pt.line, pt.col, lhs);
+                mut x = ast.node_at((*p).pool, f);
+                x.name = nm.text;
+                ast.node_store((*p).pool, f, x);
+                lhs = f;
+            } else if pt.kind == 20 {
+                advance(p);
+                let to = parse_type(p);
+                if to == 0 {
+                    return lhs;
+                }
+                lhs = ast.mk2((*p).pool, "cast", pt.line, pt.col, lhs, to);
+            } else if pt.kind == 26 && !(*p).no_struct_lit && is_struct_lit_base(p, lhs) {
+                advance(p);
+                let sl = parse_struct_literal(p, lhs, pt.line, pt.col);
+                if sl == 0 {
+                    return 0;
+                }
+                lhs = sl;
+            } else {
+                looping = false;
+            }
+        }
+
+        // ---- binary ----
+        mut climbing = true;
+        while climbing {
+            let k = cur_kind(p);
+            let prec = bin_prec(k);
+            if prec == 0 || prec < min_prec {
+                climbing = false;
+            } else {
+                let opt = cur(p);
+                advance(p);
+                let rhs = parse_expr_prec(p, prec + 1);
+                if rhs == 0 {
+                    return 0;
+                }
+                let n = ast.mk2((*p).pool, "binary", opt.line, opt.col, lhs, rhs);
+                mut x = ast.node_at((*p).pool, n);
+                x.name = bin_name(k);
+                ast.node_store((*p).pool, n, x);
+                lhs = n;
+            }
+        }
+        return lhs;
+    }
+}
+
+fn is_struct_lit_base(p: *mut P, e: i32) -> bool {
+    unsafe {
+        let n = ast.node_at((*p).pool, e);
+        if n.kind == "ident" {
+            return true;
+        }
+        if n.kind == "field" {
+            let inner = ast.node_at((*p).pool, ast.kid_at((*p).pool, n.koff));
+            return inner.kind == "ident";
+        }
+        return false;
+    }
+}
+
+// struct literal: base is an identifier (possibly module-qualified via a field
+// access) followed by '{' field ':' expr ... '}'
+fn parse_struct_literal(p: *mut P, base: i32, line: i32, col: i32) -> i32 {
+    unsafe {
+        let b = ast.node_at((*p).pool, base);
+        mut name = "";
+        mut ok = true;
+        if b.kind == "ident" {
+            name = b.name;
+        } else if b.kind == "field" {
+            let inner = ast.node_at((*p).pool, ast.kid_at((*p).pool, b.koff));
+            if inner.kind == "ident" {
+                let joined = strings.concat(inner.name, ".");
+                name = strings.concat(joined, b.name);
+                free(joined);
+            } else {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        if !ok {
+            error_at(p, line, col, "invalid struct literal base expression");
+            return 0;
+        }
+        let mark = ast.kid_mark((*p).pool);
+        if !check(p, 27) {
+            mut more = true;
+            while more {
+                let ft = cur(p);
+                if ft.kind != 1 {
+                    sync(p, 30, 27, 0, 0);
+                    match(p, 30);
+                    more = false;
+                } else {
+                    advance(p);
+                    if !match(p, 32) {
+                        let c = cur(p);
+                        error_at(p, c.line, c.col,
+                                 "expected ':' after field name in struct literal");
+                        sync(p, 30, 27, 0, 0);
+                        match(p, 30);
+                        more = false;
+                    } else {
+                        let val = parse_expr_prec(p, 1);
+                        if val != 0 {
+                            let fi = ast.mk1((*p).pool, "fieldinit", ft.line, ft.col, val);
+                            mut x = ast.node_at((*p).pool, fi);
+                            x.name = ft.text;
+                            ast.node_store((*p).pool, fi, x);
+                            ast.kid_add((*p).pool, fi);
+                        }
+                        if !match(p, 30) {
+                            more = false;
+                        }
+                    }
+                }
+            }
+        }
+        if !match(p, 27) {
+            let c = cur(p);
+            error_at(p, c.line, c.col,
+                     found_msg("expected '}' to close struct literal, found ", c.kind));
+        }
+        let n = ast.node_new((*p).pool, "structlit", b.line, b.col);
+        mut x = ast.node_at((*p).pool, n);
+        x.name = name;
+        ast.node_store((*p).pool, n, x);
+        ast.node_end((*p).pool, n, mark);
+        return n;
+    }
+}
+
+fn parse_expr(p: *mut P) -> i32 {
+    return parse_expr_prec(p, 1);
+}
+
+fn parse_range_or_expr(p: *mut P) -> i32 {
+    unsafe {
+        let e = parse_expr(p);
+        if e == 0 {
+            return 0;
+        }
+        if check(p, 35) {
+            let dot = cur(p);
+            advance(p);
+            let hi = parse_expr(p);
+            if hi == 0 {
+                return 0;
+            }
+            return ast.mk2((*p).pool, "range", dot.line, dot.col, e, hi);
+        }
+        return e;
+    }
+}
+
+// Expression parse for positions where a following '{' starts a body rather
+// than a struct literal (if/while conditions, for bounds).
+fn parse_cond_expr(p: *mut P) -> i32 {
+    unsafe {
+        let saved = (*p).no_struct_lit;
+        (*p).no_struct_lit = true;
+        let e = parse_expr(p);
+        (*p).no_struct_lit = saved;
+        return e;
+    }
+}
+
+// ------------------------------------------------------------------
+// statements
+//
+// One function for every statement form including blocks: `ctx` is "" when any
+// statement is acceptable and non-empty when a block is required, in which case
+// it names the construct in diagnostics. Block parsing is inlined here because
+// blocks contain statements (mutual recursion again).
+// ------------------------------------------------------------------
+
+fn parse_stmt(p: *mut P, ctx: str) -> i32 {
+    unsafe {
+        let t = cur(p);
+        if len(ctx) > 0 || t.kind == 26 {
+            mut c = ctx;
+            if len(c) == 0 {
+                c = "block";
+            }
+            if !match(p, 26) {
+                let msg = strings.concat("expected '{' to begin ", c);
+                let msg2 = strings.concat(msg, ", found ");
+                error_at(p, t.line, t.col, strings.concat(msg2, tok_name(t.kind)));
+                free(msg);
+                free(msg2);
+                sync(p, 27, 0, 0, 0);
+                match(p, 27);
+                return ast.mk((*p).pool, "block", t.line, t.col);
+            }
+            let mark = ast.kid_mark((*p).pool);
+            while !check(p, 27) && !at_eof(p) {
+                let s = parse_stmt(p, "");
+                if s != 0 {
+                    ast.kid_add((*p).pool, s);
+                } else if !at_eof(p) {
+                    advance(p);
+                }
+            }
+            if !match(p, 27) {
+                let c2 = cur(p);
+                let msg = strings.concat("expected '}' to close ", c);
+                let msg2 = strings.concat(msg, ", found ");
+                error_at(p, c2.line, c2.col, strings.concat(msg2, tok_name(c2.kind)));
+                free(msg);
+                free(msg2);
+            }
+            let n = ast.node_new((*p).pool, "block", t.line, t.col);
+            ast.node_end((*p).pool, n, mark);
+            return n;
+        }
+        if t.kind == 6 || t.kind == 7 {
+            advance(p);
+            mut is_mut = 0;
+            if t.kind == 7 {
+                is_mut = 1;
+            }
+            if is_mut == 0 && check(p, 7) {
+                // `let mut x: T = ...;` is a synonym of `mut x: T = ...;`
+                advance(p);
+                is_mut = 1;
+            }
+            let name_tok = cur(p);
+            if name_tok.kind != 1 {
+                error_at(p, name_tok.line, name_tok.col,
+                         found_msg("expected identifier, found ", name_tok.kind));
+                return 0;
+            }
+            advance(p);
+            mut ty = 0;
+            if match(p, 32) {
+                ty = parse_type(p);
+                if ty == 0 {
+                    return 0;
+                }
+            }
+            mut init = 0;
+            if match(p, 42) {
+                init = parse_expr(p);
+                if init == 0 {
+                    return 0;
+                }
+            }
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ';' after variable declaration, found ", c.kind));
+                hint_last(p, "declarations must end with a semicolon");
+            }
+            let n = ast.mk2((*p).pool, "var", t.line, t.col, ty, init);
+            mut x = ast.node_at((*p).pool, n);
+            x.flag = is_mut;
+            x.name = name_tok.text;
+            ast.node_store((*p).pool, n, x);
+            return n;
+        }
+        if t.kind == 10 {
+            advance(p);
+            let cond = parse_cond_expr(p);
+            if cond == 0 {
+                return 0;
+            }
+            let thenb = parse_stmt(p, "if body");
+            mut elseb = 0;
+            if check(p, 11) {
+                advance(p);
+                if check(p, 10) {
+                    elseb = parse_stmt(p, "");
+                } else {
+                    elseb = parse_stmt(p, "else body");
+                }
+            }
+            return ast.mk3((*p).pool, "if", t.line, t.col, cond, thenb, elseb);
+        }
+        if t.kind == 12 {
+            advance(p);
+            let cond = parse_cond_expr(p);
+            if cond == 0 {
+                return 0;
+            }
+            let body = parse_stmt(p, "while body");
+            return ast.mk2((*p).pool, "while", t.line, t.col, cond, body);
+        }
+        if t.kind == 13 {
+            advance(p);
+            let var = cur(p);
+            if var.kind != 1 {
+                return 0;
+            }
+            advance(p);
+            if !match(p, 14) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected 'in' after for-loop variable, found ", c.kind));
+                return 0;
+            }
+            let saved = (*p).no_struct_lit;
+            (*p).no_struct_lit = true;
+            let range = parse_range_or_expr(p);
+            (*p).no_struct_lit = saved;
+            if range == 0 {
+                return 0;
+            }
+            mut lo = range;
+            mut hi = 0;
+            let rn = ast.node_at((*p).pool, range);
+            if rn.kind == "range" {
+                lo = ast.kid_at((*p).pool, rn.koff);
+                hi = ast.kid_at((*p).pool, rn.koff + 1);
+            }
+            let body = parse_stmt(p, "for body");
+            let n = ast.mk3((*p).pool, "for", t.line, t.col, lo, hi, body);
+            mut x = ast.node_at((*p).pool, n);
+            x.name = var.text;
+            ast.node_store((*p).pool, n, x);
+            return n;
+        }
+        if t.kind == 9 {
+            advance(p);
+            mut val = 0;
+            if !check(p, 31) && !check(p, 27) {
+                val = parse_expr(p);
+                if val == 0 {
+                    return 0;
+                }
+            }
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ';' after return statement, found ", c.kind));
+            }
+            return ast.mk1((*p).pool, "return", t.line, t.col, val);
+        }
+        if t.kind == 15 {
+            advance(p);
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col, "expected ';' after 'break'");
+            }
+            return ast.mk((*p).pool, "break", t.line, t.col);
+        }
+        if t.kind == 16 {
+            advance(p);
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col, "expected ';' after 'continue'");
+            }
+            return ast.mk((*p).pool, "continue", t.line, t.col);
+        }
+        if t.kind == 17 {
+            advance(p);
+            let inner = parse_stmt(p, "");
+            if inner == 0 {
+                return 0;
+            }
+            let ik = ast.node_at((*p).pool, inner).kind;
+            if ik != "exprstmt" && ik != "assign" && ik != "compound" && ik != "block" {
+                let il = ast.node_at((*p).pool, inner);
+                error_at(p, il.line, il.col,
+                         "deferred action must be an expression, assignment, or block");
+                return 0;
+            }
+            return ast.mk1((*p).pool, "defer", t.line, t.col, inner);
+        }
+        if t.kind == 18 {
+            advance(p);
+            let body = parse_stmt(p, "unsafe block");
+            return ast.mk1((*p).pool, "unsafe", t.line, t.col, body);
+        }
+        if t.kind == 31 {
+            advance(p);
+            return parse_stmt(p, "");
+        }
+        let e = parse_expr(p);
+        if e == 0 {
+            return 0;
+        }
+        let k = cur_kind(p);
+        if k == 42 {
+            advance(p);
+            let value = parse_expr(p);
+            if value == 0 {
+                return 0;
+            }
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ';' after assignment, found ", c.kind));
+            }
+            return ast.mk2((*p).pool, "assign", t.line, t.col, e, value);
+        }
+        if is_compound_assign(k) {
+            advance(p);
+            let value = parse_expr(p);
+            if value == 0 {
+                return 0;
+            }
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ';' after compound assignment, found ", c.kind));
+            }
+            let n = ast.mk2((*p).pool, "compound", t.line, t.col, e, value);
+            mut x = ast.node_at((*p).pool, n);
+            x.name = bin_name(compound_bin(k));
+            ast.node_store((*p).pool, n, x);
+            return n;
+        }
+        if !match(p, 31) {
+            let c = cur(p);
+            error_at(p, c.line, c.col,
+                     found_msg("expected ';' after expression statement, found ", c.kind));
+        }
+        return ast.mk1((*p).pool, "exprstmt", t.line, t.col, e);
+    }
+}
+
+// ------------------------------------------------------------------
+// top-level declarations
+// ------------------------------------------------------------------
+
+fn parse_import(p: *mut P, kw_line: i32, kw_col: i32) -> i32 {
+    unsafe {
+        let t = cur(p);
+        let name = cur(p);
+        if !match(p, 1) {
+            error_at(p, t.line, t.col,
+                     found_msg("expected module name after 'import', found ", t.kind));
+            sync(p, 31, 0, 5, 8);
+            match(p, 31);
+            return 0;
+        }
+        if !match(p, 31) {
+            let c = cur(p);
+            error_at(p, c.line, c.col, "expected ';' after import statement");
+        }
+        return ast.mk_named((*p).pool, "import", kw_line, kw_col, name.text);
+    }
+}
+
+fn parse_struct(p: *mut P) -> i32 {
+    unsafe {
+        let t = cur(p);
+        advance(p);   // 'struct'
+        let name_tok = cur(p);
+        if name_tok.kind != 1 {
+            error_at(p, name_tok.line, name_tok.col,
+                     found_msg("expected identifier, found ", name_tok.kind));
+            return 0;
+        }
+        advance(p);
+        let mark = ast.kid_mark((*p).pool);
+        if !match(p, 26) {
+            let c = cur(p);
+            error_at(p, c.line, c.col,
+                     found_msg("expected '{' to begin struct body, found ", c.kind));
+            return ast.mk_named((*p).pool, "struct", t.line, t.col, name_tok.text);
+        }
+        while !check(p, 27) && !at_eof(p) {
+            let fname = cur(p);
+            if fname.kind != 1 {
+                advance(p);
+                continue;
+            }
+            advance(p);
+            if !match(p, 32) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ':' after struct field name, found ", c.kind));
+                sync(p, 27, 30, 0, 0);
+                match(p, 30);
+                continue;
+            }
+            let fty = parse_type(p);
+            if fty == 0 {
+                sync(p, 27, 30, 0, 0);
+                match(p, 30);
+                continue;
+            }
+            let f = ast.mk1((*p).pool, "field", fname.line, fname.col, fty);
+            mut x = ast.node_at((*p).pool, f);
+            x.name = fname.text;
+            ast.node_store((*p).pool, f, x);
+            ast.kid_add((*p).pool, f);
+            if !check(p, 27) && !match(p, 30) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ',' or '}' after struct field, found ", c.kind));
+                sync(p, 27, 0, 0, 0);
+            }
+        }
+        if !match(p, 27) {
+            let c = cur(p);
+            error_at(p, c.line, c.col, "expected '}' to close struct body");
+        }
+        let n = ast.node_new((*p).pool, "struct", t.line, t.col);
+        mut x = ast.node_at((*p).pool, n);
+        x.name = name_tok.text;
+        ast.node_store((*p).pool, n, x);
+        ast.node_end((*p).pool, n, mark);
+        return n;
+    }
+}
+
+fn flag_of(b: bool) -> i32 {
+    if b {
+        return 1;
+    }
+    return 0;
+}
+
+fn parse_fn(p: *mut P, is_extern: bool) -> i32 {
+    unsafe {
+        let t = cur(p);
+        advance(p);   // 'fn'
+        let name_tok = cur(p);
+        if name_tok.kind != 1 {
+            error_at(p, name_tok.line, name_tok.col,
+                     found_msg("expected identifier, found ", name_tok.kind));
+            return 0;
+        }
+        advance(p);
+        if !match(p, 24) {
+            let c = cur(p);
+            error_at(p, c.line, c.col,
+                     found_msg("expected '(' after function name, found ", c.kind));
+            let emark = ast.kid_mark((*p).pool);
+            let vt = ast.mk_named((*p).pool, "named", t.line, t.col, "void");
+            ast.kid_add((*p).pool, vt);
+            ast.kid_add((*p).pool, 0);
+            let en = ast.node_new((*p).pool, "fn", t.line, t.col);
+            mut ex = ast.node_at((*p).pool, en);
+            ex.name = name_tok.text;
+            ex.flag = flag_of(is_extern);
+            ast.node_store((*p).pool, en, ex);
+            ast.node_end((*p).pool, en, emark);
+            return en;
+        }
+        // The return type is parsed after the parameters but comes first in the
+        // child list, so its slot is reserved here and patched in below.
+        let mark = ast.kid_mark((*p).pool);
+        ast.kid_add((*p).pool, 0);
+        while !check(p, 25) && !at_eof(p) {
+            let pt = cur(p);
+            mut is_mut = 0;
+            if check(p, 7) {
+                advance(p);
+                is_mut = 1;
+            }
+            let pname = cur(p);
+            if pname.kind != 1 {
+                sync(p, 30, 25, 0, 0);
+                match(p, 30);
+                continue;
+            }
+            advance(p);
+            if !match(p, 32) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ':' after parameter name, found ", c.kind));
+                return 0;
+            }
+            let pty = parse_type(p);
+            if pty == 0 {
+                return 0;
+            }
+            let pm = ast.mk1((*p).pool, "param", pt.line, pt.col, pty);
+            mut px = ast.node_at((*p).pool, pm);
+            px.name = pname.text;
+            px.flag = is_mut;
+            ast.node_store((*p).pool, pm, px);
+            ast.kid_add((*p).pool, pm);
+            if !match(p, 30) && !check(p, 25) {
+                let c = cur(p);
+                error_at(p, c.line, c.col,
+                         found_msg("expected ',' or ')' in parameter list, found ", c.kind));
+                return 0;
+            }
+        }
+        if !match(p, 25) {
+            let c = cur(p);
+            error_at(p, c.line, c.col, "expected ')' to close parameter list");
+        }
+        mut ret = 0;
+        if match(p, 33) {
+            ret = parse_type(p);
+            if ret == 0 {
+                return 0;
+            }
+        } else {
+            ret = ast.mk_named((*p).pool, "named", t.line, t.col, "void");
+        }
+        ast.kid_patch((*p).pool, mark, ret);
+        mut body = 0;
+        if is_extern {
+            if !match(p, 31) {
+                let c = cur(p);
+                error_at(p, c.line, c.col, "expected ';' after extern function declaration");
+            }
+        } else {
+            body = parse_stmt(p, "function body");
+        }
+        ast.kid_add((*p).pool, body);
+        let n = ast.node_new((*p).pool, "fn", t.line, t.col);
+        mut x = ast.node_at((*p).pool, n);
+        x.name = name_tok.text;
+        x.flag = flag_of(is_extern);
+        ast.node_store((*p).pool, n, x);
+        ast.node_end((*p).pool, n, mark);
+        return n;
+    }
+}
+
+fn parse_program(p: *mut P) -> i32 {
+    unsafe {
+        let mark = ast.kid_mark((*p).pool);
+        while !at_eof(p) {
+            let t = cur(p);
+            if t.kind == 19 {
+                advance(p);
+                let d = parse_import(p, t.line, t.col);
+                if d != 0 {
+                    ast.kid_add((*p).pool, d);
+                }
+                continue;
+            }
+            if t.kind == 8 {
+                let d = parse_struct(p);
+                if d != 0 {
+                    ast.kid_add((*p).pool, d);
+                }
+                continue;
+            }
+            mut is_extern = false;
+            if t.kind == 21 {
+                advance(p);
+                if !check(p, 5) {
+                    error_at(p, t.line, t.col, "'extern' must be followed by 'fn'");
+                    sync(p, 5, 8, 19, 0);
+                    continue;
+                }
+                is_extern = true;
+            }
+            if check(p, 5) {
+                let d = parse_fn(p, is_extern);
+                if d != 0 {
+                    ast.kid_add((*p).pool, d);
+                }
+                continue;
+            }
+            error_at(p, t.line, t.col, found_msg(
+                "expected a declaration (fn, struct, or import) at file scope, found ",
+                t.kind));
+            sync(p, 5, 8, 19, 0);
+        }
+        let root = ast.node_new((*p).pool, "program", 1, 1);
+        ast.node_end((*p).pool, root, mark);
+        return root;
+    }
+}

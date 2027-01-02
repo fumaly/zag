@@ -427,6 +427,11 @@ static void print_check_report(const CheckOutcome *out) {
            (unsigned long long)st->modules, (unsigned long long)st->parsed,
            (unsigned long long)st->interface_hits, (unsigned long long)st->body_hits,
            (unsigned long long)st->body_misses);
+    printf("invalidations: %llu (own source changed %llu, dependents of changed "
+           "interfaces %llu), rebuilt %llu\n",
+           (unsigned long long)(st->invalidated_self + st->invalidated_deps),
+           (unsigned long long)st->invalidated_self, (unsigned long long)st->invalidated_deps,
+           (unsigned long long)st->parsed);
     printf("manifest no-op hits: %llu\n", (unsigned long long)st->manifest_hits);
     printf("source bytes hashed: %llu\n", (unsigned long long)st->bytes_hashed);
     printf("incremental: %s%s\n", out->used_incremental ? "yes" : "no",

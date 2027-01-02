@@ -258,7 +258,9 @@ typedef struct FileSig {
 } FileSig;
 
 int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *out_len);
-/* Reads a file in one pass and hashes the bytes as they arrive. `sig` (when
+/* Reads a file in one pass and hashes the bytes as they arrive. `out_hash`
+ * may be NULL to skip hashing (the caller already has a verified hash).
+ * `sig` (when
  * non-NULL) receives the file identity from the same fstat. */
 int read_entire_file_hashed(Arena *arena, const char *path, char **out_data,
                             size_t *out_len, uint64_t *out_hash, FileSig *sig);

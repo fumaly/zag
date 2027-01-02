@@ -33,8 +33,8 @@ CORPUS = [
     "std/io/io.zag",
     "std/strings/strings.zag",
     "std/memory/memory.zag",
-    "compiler/selfhost/lexer/lexer.zag",
-    "compiler/selfhost/lexer/driver.zag",
+    "compiler/selfhost/lexer.zag",
+    "compiler/selfhost/lexer_driver.zag",
 ]
 
 EDGE_CASES = {
@@ -47,6 +47,9 @@ EDGE_CASES = {
     "unterminated.zag": '"abc',
     "newline_string.zag": '"abc\nfn',
     "block_comment.zag": "/* never closed",
+    "block_comment_eof_line.zag": "fn x() {}\n/* never closed\n",
+    "string_escape_newline.zag": '"a\\\nb"\n',
+    "truncated_hex_escape.zag": '"\\x4',
     "invalid.zag": "fn @ § x\n",
     "crlf.zag": "fn main() -> i32 {\r\n    return 0;\r\n}\r\n",
     "deep_comment.zag": "// one\n/* two\n three */ fn x() {}\n",
@@ -81,7 +84,7 @@ def main():
         td = pathlib.Path(td)
         driver = td / ("zlexer.exe" if sys.platform.startswith("win") else "zlexer")
         proc = subprocess.run(
-            [args.zag, "build", str(root / "compiler/selfhost/lexer/driver.zag"),
+            [args.zag, "build", str(root / "compiler/selfhost/lexer_driver.zag"),
              "-o", str(driver)],
             capture_output=True, text=True, cwd=str(td))
         if proc.returncode != 0:

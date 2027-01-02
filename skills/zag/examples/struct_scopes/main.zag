@@ -1,0 +1,13 @@
+// a.zag and b.zag may both declare `struct Item`
+import a;
+import b;
+import memory;
+
+fn main() -> i32 {
+    let x = a.make(7);          // a.Item
+    let y: b.Item = b.make("hi");
+    print(a.get(x));
+    print(memory.size_of(a.Item));   // 4
+    print(memory.size_of(b.Item));   // 24 (str is 16 bytes, i64 is 8)
+    return 0;
+}

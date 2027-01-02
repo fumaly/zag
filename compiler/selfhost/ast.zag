@@ -1,0 +1,413 @@
+// ast.zag - AST for the Zag-written (Stage 1) parser.
+//
+// Nodes live in a flat, index-addressed pool: a node is an i32 index into
+// `Pool.nodes` and 0 is the null node. Children are not pointers either; each
+// node records a range (koff, nkids) into a separate i32 array of child
+// indices. Both arrays grow by doubling, so allocation is predictable and the
+// whole tree is released by one pool_free().
+//
+// Kind names are strings rather than integer tags because Zag has no
+// module-level constants, so a tag table could only be repeated as magic
+// numbers at every call site. Strings keep the tree self-describing and make
+// the differential dump trivial; integer tags become worthwhile once Zag can
+// declare compile-time constants.
+//
+// Child layout per kind (fixed arity is deliberate, so the dumper and the
+// differential comparison can rely on it). Every node dumps as
+//   <kind> flag=<f> num=<n> [name=<..>] [text=<..>]
+// followed by its children:
+//
+//   program                      decls
+//   import  name
+//   struct  name                 field*
+//   field   name                 type
+//   fn      name, flag=extern    ret, param*, body
+//   param   name, flag=mut       type
+//   named   name
+//   ptr     flag=mut             pointee
+//   array   num=len              elem
+//   void                         -
+//   none                         -
+//   int     flag=neg, num        -
+//   float   text                 -
+//   string  text                 -
+//   bool    flag=value           -
+//   ident   name                 -
+//   arraylit flag=repeat         elem*
+//   structlit name               fieldinit*
+//   fieldinit name               value
+//   call                         callee, arg*
+//   index                        base, index
+//   slice                        base, lo, hi
+//   field   name                 base
+//   cast                         value, type
+//   unary   name=op              operand
+//   deref                        operand
+//   addr    flag=mut             operand
+//   binary  name=op              left, right
+//   range                        lo, hi
+//   block                        stmt*
+//   var     name, flag=mut       type, init
+//   if                           cond, then, else
+//   while                        cond, body
+//   for     name                 lo, hi, body
+//   return                       value
+//   break, continue              -
+//   defer                        stmt
+//   unsafe                       block
+//   exprstmt                     expr
+//   assign                       target, value
+//   compound name=op             target, value
+
+import strings;
+import io;
+
+struct Node {
+    kind: str,
+    name: str,
+    text: str,
+    num: i64,
+    flag: i32,
+    line: i32,
+    col: i32,
+    koff: i32,
+    nkids: i32
+}
+
+// Children are collected on a *pending stack* and copied into the permanent
+// `kids` array when a node is finished. A node's own children therefore stay
+// contiguous even though the subtrees below them were built (and finished)
+// in between: finishing a child pops its own range off the stack again.
+struct Pool {
+    nodes: *mut Node,
+    nnodes: usize,
+    ncap: usize,
+    kids: *mut i32,
+    nkids: usize,
+    kcap: usize,
+    pend: *mut i32,
+    npend: usize,
+    pcap: usize
+}
+
+fn pool_new() -> Pool {
+    return Pool {
+        nodes: alloc(Node, 256),
+        nnodes: 0,
+        ncap: 256,
+        kids: alloc(i32, 256),
+        nkids: 0,
+        kcap: 256,
+        pend: alloc(i32, 256),
+        npend: 0,
+        pcap: 256
+    };
+}
+
+fn pool_free(p: *mut Pool) {
+    unsafe {
+        free((*p).nodes);
+        free((*p).kids);
+        free((*p).pend);
+        (*p).nodes = alloc(Node, 1);
+        (*p).kids = alloc(i32, 1);
+        (*p).pend = alloc(i32, 1);
+        (*p).nnodes = 0;
+        (*p).ncap = 1;
+        (*p).nkids = 0;
+        (*p).kcap = 1;
+        (*p).npend = 0;
+        (*p).pcap = 1;
+    }
+}
+
+fn pool_grow_nodes(p: *mut Pool) {
+    unsafe {
+        let ncap = (*p).ncap * 2;
+        let nn = alloc(Node, ncap);
+        for i in 0..(*p).nnodes {
+            nn[i] = (*p).nodes[i];
+        }
+        free((*p).nodes);
+        (*p).nodes = nn;
+        (*p).ncap = ncap;
+    }
+}
+
+fn pool_grow_kids(p: *mut Pool) {
+    unsafe {
+        let ncap = (*p).kcap * 2;
+        let nk = alloc(i32, ncap);
+        for i in 0..(*p).nkids {
+            nk[i] = (*p).kids[i];
+        }
+        free((*p).kids);
+        (*p).kids = nk;
+        (*p).kcap = ncap;
+    }
+}
+
+fn pool_grow_pend(p: *mut Pool) {
+    unsafe {
+        let ncap = (*p).pcap * 2;
+        let np = alloc(i32, ncap);
+        for i in 0..(*p).npend {
+            np[i] = (*p).pend[i];
+        }
+        free((*p).pend);
+        (*p).pend = np;
+        (*p).pcap = ncap;
+    }
+}
+
+// Appends a node and returns its index (indices start at 1).
+fn node_add(p: *mut Pool, n: Node) -> i32 {
+    unsafe {
+        if (*p).nnodes == (*p).ncap {
+            pool_grow_nodes(p);
+        }
+        (*p).nodes[(*p).nnodes] = n;
+        (*p).nnodes = (*p).nnodes + 1;
+        return ((*p).nnodes) as i32;
+    }
+}
+
+fn node_at(p: *mut Pool, i: i32) -> Node {
+    unsafe {
+        return (*p).nodes[(i - 1) as usize];
+    }
+}
+
+fn node_store(p: *mut Pool, i: i32, n: Node) {
+    unsafe {
+        (*p).nodes[(i - 1) as usize] = n;
+    }
+}
+
+fn kid_add(p: *mut Pool, k: i32) {
+    unsafe {
+        if (*p).npend == (*p).pcap {
+            pool_grow_pend(p);
+        }
+        (*p).pend[(*p).npend] = k;
+        (*p).npend = (*p).npend + 1;
+    }
+}
+
+// Overwrites a pending child slot; used to fill in a child that is parsed
+// after its position in the child list is already fixed.
+fn kid_patch(p: *mut Pool, i: i32, k: i32) {
+    unsafe {
+        (*p).pend[i as usize] = k;
+    }
+}
+
+fn kid_append(p: *mut Pool, k: i32) {
+    unsafe {
+        if (*p).nkids == (*p).kcap {
+            pool_grow_kids(p);
+        }
+        (*p).kids[(*p).nkids] = k;
+        (*p).nkids = (*p).nkids + 1;
+    }
+}
+
+fn kid_at(p: *mut Pool, i: i32) -> i32 {
+    unsafe {
+        return (*p).kids[i as usize];
+    }
+}
+
+// Marks the start of a child range; pass the result to node_end().
+fn kid_mark(p: *mut Pool) -> i32 {
+    unsafe {
+        return (*p).npend as i32;
+    }
+}
+
+fn node_end(p: *mut Pool, n: i32, mark: i32) {
+    unsafe {
+        let count = (*p).npend as i32 - mark;
+        let koff = (*p).nkids as i32;
+        for i in 0..count {
+            kid_append(p, (*p).pend[(mark + i) as usize]);
+        }
+        (*p).npend = mark as usize;
+        let idx = (n - 1) as usize;
+        (*p).nodes[idx].koff = koff;
+        (*p).nodes[idx].nkids = count;
+    }
+}
+
+fn node_new(p: *mut Pool, kind: str, line: i32, col: i32) -> i32 {
+    return node_add(p, Node {
+        kind: kind,
+        name: "",
+        text: "",
+        num: 0,
+        flag: 0,
+        line: line,
+        col: col,
+        koff: 0,
+        nkids: 0
+    });
+}
+
+fn mk(p: *mut Pool, kind: str, line: i32, col: i32) -> i32 {
+    return node_new(p, kind, line, col);
+}
+
+fn mk_named(p: *mut Pool, kind: str, line: i32, col: i32, name: str) -> i32 {
+    let n = node_new(p, kind, line, col);
+    mut x = node_at(p, n);
+    x.name = name;
+    node_store(p, n, x);
+    return n;
+}
+
+fn mk_flag(p: *mut Pool, kind: str, line: i32, col: i32, flag: i32) -> i32 {
+    let n = node_new(p, kind, line, col);
+    mut x = node_at(p, n);
+    x.flag = flag;
+    node_store(p, n, x);
+    return n;
+}
+
+fn mk_num(p: *mut Pool, kind: str, line: i32, col: i32, num: i64) -> i32 {
+    let n = node_new(p, kind, line, col);
+    mut x = node_at(p, n);
+    x.num = num;
+    node_store(p, n, x);
+    return n;
+}
+
+fn mk_num_text(p: *mut Pool, kind: str, line: i32, col: i32, num: i64, text: str) -> i32 {
+    let n = node_new(p, kind, line, col);
+    mut x = node_at(p, n);
+    x.num = num;
+    x.text = text;
+    node_store(p, n, x);
+    return n;
+}
+
+fn mk_text(p: *mut Pool, kind: str, line: i32, col: i32, text: str) -> i32 {
+    let n = node_new(p, kind, line, col);
+    mut x = node_at(p, n);
+    x.text = text;
+    node_store(p, n, x);
+    return n;
+}
+
+fn mk1(p: *mut Pool, kind: str, line: i32, col: i32, a: i32) -> i32 {
+    let m = kid_mark(p);
+    kid_add(p, a);
+    let n = node_new(p, kind, line, col);
+    node_end(p, n, m);
+    return n;
+}
+
+fn mk2(p: *mut Pool, kind: str, line: i32, col: i32, a: i32, b: i32) -> i32 {
+    let m = kid_mark(p);
+    kid_add(p, a);
+    kid_add(p, b);
+    let n = node_new(p, kind, line, col);
+    node_end(p, n, m);
+    return n;
+}
+
+fn mk3(p: *mut Pool, kind: str, line: i32, col: i32, a: i32, b: i32, c: i32) -> i32 {
+    let m = kid_mark(p);
+    kid_add(p, a);
+    kid_add(p, b);
+    kid_add(p, c);
+    let n = node_new(p, kind, line, col);
+    node_end(p, n, m);
+    return n;
+}
+
+// ------------------------------------------------------------------
+// canonical dump (the differential-test representation)
+//
+// One field per line so that no value has to be formatted onto a shared
+// line:  kind, flag, num, name, text, children..., "end".  Diagnostics
+// follow as  diag, kind, line, col, message, hint, diagend.
+// ------------------------------------------------------------------
+
+// Writes a byte string on one line, escaping everything that is not a
+// printable ASCII byte other than a backslash.
+fn put_esc(s: str) {
+    let hex = "0123456789abcdef";
+    for i in 0..len(s) {
+        let c = strings.byte_at(s, i);
+        if c > 32 && c < 127 && c != 92 {
+            io.write(s[i..i + 1]);
+        } else {
+            io.write("\\x");
+            let hi = (c / 16) as usize;
+            let lo = (c % 16) as usize;
+            io.write(hex[hi..hi + 1]);
+            io.write(hex[lo..lo + 1]);
+        }
+    }
+    io.write("\n");
+}
+
+fn put_i64(v: i64) {
+    if v < 0 {
+        io.write("-");
+        put_i64(-v);
+        return;
+    }
+    let digits = "0123456789";
+    mut div: i64 = 1;
+    while v / div >= 10 {
+        div = div * 10;
+    }
+    mut rest = v;
+    while div > 0 {
+        let d = (rest / div) as usize;
+        io.write(digits[d..d + 1]);
+        rest = rest % div;
+        div = div / 10;
+    }
+}
+
+fn put_int_line(v: i64) {
+    put_i64(v);
+    io.write("\n");
+}
+
+fn rec_head(kind: str, flag: i32, num: i64) {
+    io.write(kind);
+    io.write("\n");
+    put_int_line(flag as i64);
+    put_int_line(num);
+}
+
+fn rec_node(kind: str, flag: i32, num: i64, name: str, text: str) {
+    rec_head(kind, flag, num);
+    put_esc(name);
+    put_esc(text);
+}
+
+fn end_node() {
+    io.write("end\n");
+}
+
+fn dump_node(p: *mut Pool, idx: i32) {
+    if idx == 0 {
+        rec_node("none", 0, 0, "", "");
+        end_node();
+        return;
+    }
+    let n = node_at(p, idx);
+    rec_node(n.kind, n.flag, n.num, n.name, n.text);
+    for i in 0..n.nkids {
+        dump_node(p, kid_at(p, n.koff + i));
+    }
+    end_node();
+}
+
+fn dump_tree(p: *mut Pool, root: i32) {
+    dump_node(p, root);
+}

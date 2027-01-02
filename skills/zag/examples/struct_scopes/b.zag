@@ -1,0 +1,8 @@
+struct Item {
+    s: str,
+    n: i64,
+}
+
+fn make(s: str) -> Item {
+    return Item { s: s, n: 0 };
+}

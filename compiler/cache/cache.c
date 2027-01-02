@@ -109,7 +109,10 @@ static void enc_type(StrBuf *b, Type *t) {
     case TY_ARRAY: put8(b, 7); put64(b, t->arr_len); enc_type(b, t->elem); break;
     case TY_STRUCT:
         put8(b, 8);
-        put_str(b, t->sdecl ? t->sdecl->name : (t->name_hint ? t->name_hint : "?"));
+        if (t->sdecl)
+            put_str(b, t->sdecl->qualname ? t->sdecl->qualname : t->sdecl->name);
+        else
+            put_str(b, t->name_hint ? t->name_hint : "?");
         break;
     }
 }

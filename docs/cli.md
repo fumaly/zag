@@ -47,13 +47,15 @@ resolved relative to it (see [modules](language/modules.md)).
 | `--jobs N` | Hashing worker count (0 = automatic) |
 | `--cache-dir <dir>` | Cache directory (default: `.zag-cache` next to the root file) |
 | `--no-ownership` | Skip the ownership/borrow analysis |
-| `--low-memory` | Parse declarations only, then reparse each body while checking (slower, lower peak RSS) |
+| `--low-memory` | Two-phase parse: declarations first, each body re-parsed while it is checked. This is the default |
+| `--fast-memory` | Single-pass parse: every body stays parsed (higher peak RSS, no second lex pass) |
 
 `--stats` output looks like:
 
 ```
 cache: 276 lookups, 274 hits, 2 misses, 0 corrupt, 2 writes (0 write errors)
 modules: 276 loaded, 1 parsed, 274 interface hits, 0 body hits, 1 body misses
+invalidations: 1 (own source changed 1, dependents of changed interfaces 0), rebuilt 1
 manifest no-op hits: 0
 source bytes hashed: 1720324
 incremental: yes
@@ -64,6 +66,17 @@ timings: total 17.24 ms (hash 15.90, load 0.82 [lex 0.41, parse 0.33, module 0.0
 `arena` is the total number of bytes handed out by the compiler's arenas
 during the run, including the per-module scratch that is released again; peak
 RSS is what the process actually held.
+
+The invalidation line separates the two reasons a cached body is discarded:
+the module's own source changed, or a dependency's interface changed and the
+module has to be re-checked against it. `rebuilt` counts modules whose
+declarations had to be re-parsed (a new module, or one whose interface bytes
+changed); a rebuilt module is not counted as an invalidation because there was
+no cached result to invalidate.
+
+With the default two-phase parse, `load` covers reading and parsing declarations
+and `body` covers parsing, checking and releasing each module body, so parse
+work is split across the two phases.
 
 `zag build --stats` prints the stage table instead:
 
