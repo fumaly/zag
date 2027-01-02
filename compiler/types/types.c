@@ -176,7 +176,8 @@ static void type_name_into(const Type *t, StrBuf *sb) {
         sb_printf(sb, "; %llu]", (unsigned long long)t->arr_len);
         break;
     case TY_STRUCT:
-        sb_puts(sb, t->sdecl ? t->sdecl->name : "<struct>");
+        if (t->sdecl) sb_puts(sb, t->sdecl->qualname ? t->sdecl->qualname : t->sdecl->name);
+        else sb_puts(sb, t->name_hint ? t->name_hint : "<struct>");
         break;
     }
 }

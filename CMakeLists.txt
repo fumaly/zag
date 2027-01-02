@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-set(ZAG_VERSION "0.0.5")
+set(ZAG_VERSION "0.0.6")
 set(ZAG_PROJECT "Zag")
 
 # Link-time optimization pays off for the compiler's many small helpers
@@ -305,6 +305,10 @@ add_executable(lexer_ref tests/bootstrap/lexer_ref.c)
 target_include_directories(lexer_ref PRIVATE compiler)
 target_link_libraries(lexer_ref PRIVATE zagcore)
 
+add_executable(ast_ref tests/differential/ast_ref.c)
+target_include_directories(ast_ref PRIVATE compiler)
+target_link_libraries(ast_ref PRIVATE zagcore)
+
 # Integration test harness: compiles and executes .zag programs.
 add_executable(zagtest tests/integration/harness.c)
 target_include_directories(zagtest PRIVATE compiler)
@@ -344,6 +348,14 @@ if(Python3_Interpreter_FOUND)
                      ${CMAKE_SOURCE_DIR}/tests/differential/lexer_diff.py
                      --zag $<TARGET_FILE:zag>
                      --ref $<TARGET_FILE:lexer_ref>
+                     --src ${CMAKE_SOURCE_DIR})
+
+    # Stage 0 vs Stage 1 parser: identical ASTs, positions and diagnostics.
+    add_test(NAME zag_selfhost_parser
+             COMMAND ${Python3_EXECUTABLE}
+                     ${CMAKE_SOURCE_DIR}/tests/differential/parser_diff.py
+                     --zag $<TARGET_FILE:zag>
+                     --ref $<TARGET_FILE:ast_ref>
                      --src ${CMAKE_SOURCE_DIR})
 endif()
 

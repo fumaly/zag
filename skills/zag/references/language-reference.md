@@ -1,6 +1,6 @@
 # Zag language reference
 
-This is the complete surface of Zag v0.0.5. Anything absent here is absent
+This is the complete surface of Zag v0.0.6. Anything absent here is absent
 from the language.
 
 ## Files and program structure
@@ -190,6 +190,11 @@ fn main() -> i32 {
 - Field access through a pointer needs a dereference: `(*p).x`.
 - Structs are values: assignment, argument passing and returns copy.
 - A struct cannot contain itself by value.
+- Struct names are scoped to their module. Inside a module its own structs
+  resolve by the unqualified name; two modules may declare the same struct
+  name, and from outside they are distinct types (`a.Item`, `b.Item`).
+  Qualified names are valid wherever a type is written, including
+  `alloc(a.Item, 4)` and `memory.size_of(a.Item)`.
 - Struct literals are not allowed directly in `if`/`while` conditions or `for`
   bounds (the `{` would start the body), and parentheses do not help. Bind the
   value first: `let p = Point { x: 1.0, y: 0.0 }; if p.x > 0.0 { ... }`.
@@ -329,6 +334,26 @@ import helper; // ./helper.zag
 Resolution order: already loaded → `<std>/name/name.zag` → sibling
 `<dir of importer>/name.zag`. Use declarations as `math.sqrt(2.0)`,
 `util.helper()`, `util.Data { value: 1 }`, `*util.Data`.
+
+The std directory is found from `ZAG_STD_DIR` when set, otherwise next to the
+compiler binary (`../std`, `../share/zag/std`, ...), otherwise by walking up
+from the root source file to a directory containing `std/core/core.zag`.
+
+```zag
+// a.zag and b.zag may both declare `struct Item`
+import a;
+import b;
+import memory;
+
+fn main() -> i32 {
+    let x = a.make(7);          // a.Item
+    let y: b.Item = b.make("hi");
+    print(a.get(x));
+    print(memory.size_of(a.Item));   // 4
+    print(memory.size_of(b.Item));   // 24 (str is 16 bytes, i64 is 8)
+    return 0;
+}
+```
 
 Circular imports produce a warning and are tolerated because all declarations
 are registered before bodies are checked. `extern fn` declarations are only

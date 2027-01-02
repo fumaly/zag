@@ -1,0 +1,30 @@
+// Two modules may declare the same struct name. Inside a module an unqualified
+// name means that module's struct; from outside it is qualified (a.Item).
+import ns_a;
+import ns_b;
+import memory;
+
+fn main() -> i32 {
+    let x = ns_a.make(7);
+    let y = ns_b.make("hello");
+    print(ns_a.get(x));
+    print(ns_b.size(y));
+
+    let z: ns_a.Item = ns_a.make(3);
+    print(z.v);
+
+    let w: ns_b.Item = ns_b.make("abc");
+    print(ns_b.size(w));
+
+    // qualified names work wherever a type is written, and the two structs
+    // keep their own layout: i32 vs str
+    print(memory.size_of(ns_a.Item));
+    print(memory.size_of(ns_b.Item));
+    unsafe {
+        let items = alloc(ns_a.Item, 2);
+        items[1] = ns_a.make(42);
+        print(ns_a.get(items[1]));
+        free(items);
+    }
+    return 0;
+}

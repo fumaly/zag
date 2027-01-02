@@ -1,0 +1,11 @@
+struct Item {
+    v: i32,
+}
+
+fn make(v: i32) -> Item {
+    return Item { v: v };
+}
+
+fn get(it: Item) -> i32 {
+    return it.v;
+}

@@ -125,7 +125,7 @@ typedef struct Inc {
     size_t mods_cap;
     bool failed;
     bool timing;            /* a caller asked for stats or timings */
-    bool low_memory;        /* drop parsed bodies; reparse when checking */
+    bool low_memory;        /* two-phase parse: headers first, bodies on demand */
     const char *fail_reason;
     CheckOutcome *out;
     const char *root_dir;
@@ -160,6 +160,8 @@ static void merge_stats(CheckOutcome *out, CacheDB *db) {
     cs.interface_hits = out->stats.interface_hits;
     cs.body_hits = out->stats.body_hits;
     cs.body_misses = out->stats.body_misses;
+    cs.invalidated_self = out->stats.invalidated_self;
+    cs.invalidated_deps = out->stats.invalidated_deps;
     out->stats = cs;
 }
 
@@ -174,34 +176,99 @@ static void inc_fail(Inc *in, const char *why) {
 /* source reading and parsing                                           */
 /* ------------------------------------------------------------------ */
 
-static bool read_source(Inc *in, const char *path, char **src, size_t *len,
-                        uint64_t *hash, FileSig *sig) {
+static bool read_source(Inc *in, Arena *a, const char *path, char **src,
+                        size_t *len, uint64_t *hash, FileSig *sig) {
     double t0 = now_ms();
-    if (read_entire_file_hashed(in->arena, path, src, len, hash, sig) != 0) return false;
-    in->out->stats.bytes_hashed += *len;
-    in->out->hash_ms += now_ms() - t0;
+    if (read_entire_file_hashed(a, path, src, len, hash, sig) != 0) return false;
+    if (hash) {
+        in->out->stats.bytes_hashed += *len;
+        in->out->hash_ms += now_ms() - t0;
+    }
     return true;
 }
 
-static Program *parse_source(Inc *in, Arena *decl_arena, const char *path,
-                             const char *modname, const char *src, size_t len,
+static bool strict_hash_env(void) {
+    const char *v = getenv("ZAG_STRICT_HASH");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+/* Source text and tokens are both dead once a module is parsed: the parser
+ * interns every name it keeps into the declaration arena. One rewound arena
+ * per module therefore replaces a per-module malloc and, more importantly,
+ * stops the source text of every module from staying resident for the whole
+ * run. */
+static Arena *g_scratch;
+
+static Arena *inc_scratch_arena(void) {
+    if (!g_scratch) g_scratch = arena_create();
+    else arena_rewind(g_scratch, 4u << 20);
+    return g_scratch;
+}
+
+static void inc_scratch_free(void) {
+    if (g_scratch) arena_destroy(g_scratch);
+    g_scratch = NULL;
+}
+
+static Program *parse_source(Inc *in, Arena *ta, Arena *decl_arena,
+                             const char *path, const char *modname,
+                             const char *src, size_t len, bool headers_only,
                              Arena **out_body) {
-    /* Tokens are temporary: lex into a private arena and free it after the
-     * AST has copied everything it keeps (identifiers are interned). */
-    Arena *ta = arena_create();
     double t0 = in->timing ? now_ms() : 0.0;
     TokList *toks = lex_source(ta, path, src, len, in->diag);
     double t1 = in->timing ? now_ms() : 0.0;
-    Arena *body = arena_create();
-    Program *prog = parse_tokens_into(decl_arena, body, toks, path, modname, in->diag);
+    Arena *body = NULL;
+    Program *prog;
+    if (headers_only) {
+        prog = parse_tokens_headers(decl_arena, toks, path, modname, in->diag);
+    } else {
+        body = arena_create();
+        prog = parse_tokens_into(decl_arena, body, toks, path, modname, in->diag);
+    }
     if (in->timing) {
         in->out->lex_ms += t1 - t0;
         in->out->parse_ms += now_ms() - t1;
     }
-    arena_destroy(ta);
     if (out_body) *out_body = body;
-    else arena_destroy(body);
+    else if (body) arena_destroy(body);
     return prog;
+}
+
+/* Drops function bodies from a header-only program so that a later pass cannot
+ * read freed memory. */
+static void clear_bodies(Program *prog) {
+    if (!prog) return;
+    for (size_t i = 0; i < prog->ndecls; i++)
+        if (prog->decls[i]->kind == DECL_FN) prog->decls[i]->u.fn->body = NULL;
+}
+
+/* Second phase of the two-phase parse: re-lexes one module and parses only its
+ * function bodies into `body_arena`, leaving the declarations untouched. */
+static bool parse_bodies_from_disk(Inc *in, IncMod *m, Program *prog,
+                                  Arena *body_arena) {
+    Arena *ta = inc_scratch_arena();
+    char *src = NULL;
+    size_t len = 0;
+    FileSig sig;
+    if (!read_source(in, ta, m->path, &src, &len, NULL, &sig)) return false;
+    /* The source was read and hashed earlier in this same run; a metadata
+     * match is the same evidence the manifest fast path accepts, so the
+     * second full-content hash is only needed when the metadata moved (or
+     * when ZAG_STRICT_HASH=1 asks for it). */
+    if (strict_hash_env() || !file_sig_eq(&sig, &m->sig)) {
+        uint64_t hash = zag_hash64(src, len);
+        if (hash != m->content_hash) return false;
+    }
+    TokList *toks = lex_source(ta, m->path, src, len, in->diag);
+    if (diag_has_errors(in->diag)) return false;
+    for (size_t i = 0; i < prog->ndecls; i++) {
+        Decl *d = prog->decls[i];
+        if (d->kind != DECL_FN) continue;
+        if (!d->u.fn->body_tok) continue;
+        parse_fn_body(in->arena, body_arena, toks, d->u.fn, m->path,
+                      m->is_root ? NULL : m->name, in->diag);
+    }
+    return !diag_has_errors(in->diag);
 }
 
 /* Statement and expression nodes are the bulk of a parsed module. Once the
@@ -521,6 +588,9 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     inc_add(in, m);
     if (name) strmap_put(&in->by_name, name, strlen(name), m);
 
+    /* The module's source text and tokens live here and are released when the
+     * next module starts; nothing outside this module points into them. */
+    Arena *ta = inc_scratch_arena();
     char *src = NULL;
     size_t len = 0;
     uint64_t hash = 0;
@@ -530,7 +600,7 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
         /* The hash was verified from the manifest; refresh the signature so
          * the next manifest keeps the warm-path shortcut for this module. */
         hash = *known;
-    } else if (!read_source(in, path, &src, &len, &hash, &m->sig)) {
+    } else if (!read_source(in, ta, path, &src, &len, &hash, &m->sig)) {
         diag_error_file(in->diag, path, 0, 0, "cannot read source file '%s'", path);
         inc_fail(in, "unreadable source");
         m->loading = false;
@@ -603,7 +673,7 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     /* ---- parse the module ---- */
     if (!src) {
         uint64_t nh = 0;
-        if (!read_source(in, path, &src, &len, &nh, &m->sig)) {
+        if (!read_source(in, ta, path, &src, &len, &nh, &m->sig)) {
             diag_error_file(in->diag, path, 0, 0, "cannot read source file '%s'", path);
             inc_fail(in, "unreadable source");
             m->loading = false;
@@ -617,7 +687,8 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
         }
     }
     size_t pre_start = in->diag->count;
-    Program *prog = parse_source(in, in->arena, path, is_root ? NULL : name, src, len, &m->body_arena);
+    Program *prog = parse_source(in, ta, in->arena, path, is_root ? NULL : name,
+                                 src, len, in->low_memory, &m->body_arena);
     if (diag_has_errors(in->diag)) {
         inc_fail(in, "parse error");
         m->loading = false;
@@ -639,12 +710,10 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     m->pre_diags = diag_snapshot_since(in->diag, pre_start, &m->npre);
 
     if (in->low_memory) {
-        /* The declarations stay (the interface and symbol tables need them);
-         * the body is reparsed one module at a time when it is checked. Drop
-         * it before recursing into imports so the peak covers one module. */
-        drop_program_bodies(prog, m->body_arena);
+        /* Headers only: no statement or expression nodes exist yet, so the
+         * whole project's declarations fit in memory at once. The bodies are
+         * parsed one module at a time during body checking. */
         m->body_arena = NULL;
-        if ((in->nmods & 31) == 0) heap_trim();
     }
 
     if (is_root) {
@@ -686,7 +755,6 @@ static IncMod *inc_load(Inc *in, const char *name, const char *path, bool is_roo
     m->iface_len = ifb.len;
     m->iface_hash = cache_merkle_hash(in->arena, mod, m->iface_bytes_hash);
     if (in->timing) in->out->module_ms += now_ms() - t_hash;
-    if (in->low_memory) m->prog = NULL;
     m->interface_ok = true;
     m->body_valid = false;
     in->out->stats.body_misses++;
@@ -761,6 +829,7 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
     lin.tag_hash = base->tag_hash;
     lin.known_hashes = base->known_hashes;
     lin.force_parse = base->force_parse;
+    lin.low_memory = base->low_memory;
     strmap_init(&lin.by_name, a);
     lin.sem = sem_new(a, diag, NULL, NULL);
     lin.sem->ownership = opts->ownership;
@@ -823,6 +892,15 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
         if (!m || !m->parsed || !m->prog) return false;
         if (m->iface_bytes_hash != mm->iface_bytes_hash) return false;
         if (!same_imports(a, m, mm)) return false;
+        Arena *temp_body = NULL;
+        if (lin.low_memory) {
+            temp_body = arena_create();
+            if (!parse_bodies_from_disk(&lin, m, m->prog, temp_body)) {
+                clear_bodies(m->prog);
+                arena_destroy(temp_body);
+                return false;
+            }
+        }
         size_t s2 = diag->count;
         int e0 = diag->errors;
         sem_check_program_bodies(lin.sem, m->prog);
@@ -831,8 +909,13 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
         m->body_capped = diag->errors_capped;
         m->body_valid = !m->body_capped;
         m->body_checked = true;
-        drop_program_bodies(m->prog, m->body_arena);
-        m->body_arena = NULL;
+        if (temp_body) {
+            clear_bodies(m->prog);
+            arena_destroy(temp_body);
+        } else {
+            drop_program_bodies(m->prog, m->body_arena);
+            m->body_arena = NULL;
+        }
     }
     if (has_unresolved(diag, bstart)) return false;
     double t_body1 = now_ms();
@@ -894,6 +977,7 @@ static bool try_local_edit(Inc *base, Diag *diag, const char *root_file,
     lout.stats.modules = man->nmods;
     lout.stats.body_hits = man->nmods - nchanged;
     lout.stats.body_misses = nchanged;
+    lout.stats.invalidated_self = nchanged;
     merge_stats(&lout, lin.cache);
     lout.load_ms = t_load1 - t_load0;
     lout.body_ms = t_body1 - t_load1;
@@ -969,8 +1053,10 @@ static int run_classic(Arena *arena, Diag *diag, const char *root_file) {
 /* driver                                                               */
 /* ------------------------------------------------------------------ */
 
-int incremental_check(Arena *arena, Diag *diag, const char *root_file,
-                      const CheckOptions *opts, CheckOutcome *out) {
+static int incremental_check_inner(Arena *arena, Diag *diag,
+                                   const char *root_file,
+                                   const CheckOptions *opts, CheckOutcome *out,
+                                   CacheDB **out_cache) {
     memset(out, 0, sizeof *out);
     double t_start = now_ms();
     types_init(arena);
@@ -982,15 +1068,16 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
     in.out = out;
     strmap_init(&in.by_name, arena);
     in.root_dir = path_dirname(arena, root_file);
-    in.std_dir = mod_find_std_dir(arena);
+    in.std_dir = mod_find_std_dir_for(arena, root_file);
     strmap_init(&in.known_hashes, arena);
     strmap_init(&in.force_parse, arena);
 
     in.timing = opts->stats || opts->timings;
-    in.low_memory = opts->low_memory;
+    in.low_memory = opts->low_memory && !opts->fast_memory;
     const char *tag = incremental_cache_tag(arena, opts->ownership);
     in.tag_hash = zag_hash64(tag, strlen(tag));
     in.cache = cache_open(arena, root_file, opts->use_cache, opts->cache_dir, tag);
+    *out_cache = in.cache;
     out->cache_dir = in.cache->dir;
     if (opts->clear_cache) cache_clear(in.cache);
 
@@ -1003,7 +1090,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         out->total_ms = now_ms() - t_start;
         out->stats.modules = in.nmods;
         merge_stats(out, in.cache);
-        return out->rc;
+        goto out_rc;
     }
 
     /* ---- whole-program manifest: exact no-op fast path ---- */
@@ -1026,10 +1113,10 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
             out->total_ms = now_ms() - t_start;
             if (opts->why)
                 printf("  manifest: %zu files unchanged, replayed cached result\n", man.nmods);
-            return out->rc;
+            goto out_rc;
         }
         if (try_local_edit(&in, diag, root_file, &man, &mv, opts, out, t_start))
-            return out->rc;
+            goto out_rc;
         diag_reset(diag);
     }
 
@@ -1049,7 +1136,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         out->total_ms = now_ms() - t_start;
         out->stats.modules = in.nmods;
         merge_stats(out, in.cache);
-        return out->rc;
+        goto out_rc;
     }
 
     in.context_hash = compute_context_hash(&in);
@@ -1064,6 +1151,8 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
             m->reason = "interface cached, body cached";
         } else {
             in.out->stats.body_misses++;
+            if (strmap_get_cstr(&in.force_parse, m->path)) in.out->stats.invalidated_self++;
+            else in.out->stats.invalidated_deps++;
             m->reason = "interface cached, body needs checking";
         }
     }
@@ -1083,7 +1172,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         out->total_ms = now_ms() - t_start;
         out->stats.modules = in.nmods;
         merge_stats(out, in.cache);
-        return out->rc;
+        goto out_rc;
     }
 
     /* ---- body checking, dependency-first ---- */
@@ -1104,19 +1193,32 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         bool cap0 = diag->errors_capped;
         Program *prog = m->prog;
         Arena *temp_decl = NULL;
+        Arena *temp_body = NULL;
+        if (prog && in.low_memory) {
+            temp_body = arena_create();
+            if (!parse_bodies_from_disk(&in, m, prog, temp_body)) {
+                clear_bodies(prog);
+                arena_destroy(temp_body);
+                inc_fail(&in, "body reparse failed while checking");
+                break;
+            }
+        }
         if (!prog) {
             /* interface came from the cache; parse the body on demand */
             char *src = NULL;
             size_t len = 0;
             uint64_t hash = 0;
-            if (!read_source(&in, m->path, &src, &len, &hash, &m->sig) || hash != m->content_hash) {
+            Arena *ta = inc_scratch_arena();
+            if (!read_source(&in, ta, m->path, &src, &len, &hash, &m->sig) ||
+                hash != m->content_hash) {
                 inc_fail(&in, "source changed while checking");
                 break;
             }
             Arena *decl_arena = in.arena;
             if (in.low_memory) temp_decl = decl_arena = arena_create();
-            prog = parse_source(&in, decl_arena, m->path, m->is_root ? NULL : m->name,
-                                src, len, &m->body_arena);
+            prog = parse_source(&in, ta, decl_arena, m->path,
+                                m->is_root ? NULL : m->name, src, len, false,
+                                &m->body_arena);
             if (diag_has_errors(diag)) {
                 if (temp_decl) { drop_program_bodies(prog, m->body_arena); arena_destroy(temp_decl); m->body_arena = NULL; }
                 inc_fail(&in, "parse error while checking body");
@@ -1138,8 +1240,13 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         m->body_capped = cap0 || diag->errors_capped;
         /* A capped diagnostic stream cannot be replayed faithfully. */
         m->body_valid = !m->body_capped;
-        drop_program_bodies(m->prog, m->body_arena);
-        m->body_arena = NULL;
+        if (temp_body) {
+            clear_bodies(prog);
+            arena_destroy(temp_body);
+        } else {
+            drop_program_bodies(m->prog, m->body_arena);
+            m->body_arena = NULL;
+        }
         if (temp_decl) arena_destroy(temp_decl);
     }
     out->body_ms = now_ms() - t_body;
@@ -1153,7 +1260,7 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
         out->total_ms = now_ms() - t_start;
         out->stats.modules = in.nmods;
         merge_stats(out, in.cache);
-        return out->rc;
+        goto out_rc;
     }
 
     /* ---- write cache entries ---- */
@@ -1221,5 +1328,16 @@ int incremental_check(Arena *arena, Diag *diag, const char *root_file,
             printf("  %s: %s\n", m->path, m->reason ? m->reason : "?");
         }
     }
+
+out_rc:
     return out->rc;
+}
+
+int incremental_check(Arena *arena, Diag *diag, const char *root_file,
+                      const CheckOptions *opts, CheckOutcome *out) {
+    CacheDB *cache = NULL;
+    int rc = incremental_check_inner(arena, diag, root_file, opts, out, &cache);
+    inc_scratch_free();
+    cache_finish(cache);
+    return rc;
 }

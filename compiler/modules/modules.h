@@ -70,5 +70,8 @@ Module *mod_import(ModuleLoader *ml, const char *name, Loc loc);
 /* std directory discovery: relative to the current executable and via the
  * ZAG_STD_DIR environment variable. Called by the loader on demand. */
 const char *mod_find_std_dir(Arena *arena);
+/* Same lookup, plus a walk up from the root source file; use this when the
+ * binary may live outside the source tree. */
+const char *mod_find_std_dir_for(Arena *arena, const char *main_file);
 
 #endif /* ZAG_MODULES_H */

@@ -109,7 +109,10 @@ static void enc_type(StrBuf *b, Type *t) {
     case TY_ARRAY: put8(b, 7); put64(b, t->arr_len); enc_type(b, t->elem); break;
     case TY_STRUCT:
         put8(b, 8);
-        put_str(b, t->sdecl ? t->sdecl->name : (t->name_hint ? t->name_hint : "?"));
+        if (t->sdecl)
+            put_str(b, t->sdecl->qualname ? t->sdecl->qualname : t->sdecl->name);
+        else
+            put_str(b, t->name_hint ? t->name_hint : "?");
         break;
     }
 }
@@ -300,19 +303,110 @@ CacheDB *cache_open(Arena *arena, const char *root_file, bool enabled,
     return db;
 }
 
-static char *entry_path(Arena *a, CacheDB *db, const char *path) {
-    uint64_t h = zag_hash64(path, strlen(path));
-    return arena_sprintf(a, "%s/%016llx.zic", db->dir, (unsigned long long)h);
+static char *shard_path(Arena *a, CacheDB *db, size_t idx) {
+    return arena_sprintf(a, "%s/s%03u.zic", db->dir, (unsigned)idx);
+}
+
+/* Reads exactly `len` bytes at `off`. Used to fetch a single entry out of a
+ * shard without reading the whole shard. */
+static int read_range(const char *path, size_t off, size_t len, Arena *a,
+                      char **out) {
+    *out = NULL;
+    if (len == 0) return -1;
+#if defined(_WIN32)
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char *buf = (char *)arena_alloc(a, len + 1);
+    if (fseek(f, (long)off, SEEK_SET) != 0) { fclose(f); return -1; }
+    size_t got = fread(buf, 1, len, f);
+    fclose(f);
+    if (got != len) return -1;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char *buf = (char *)arena_alloc(a, len + 1);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = pread(fd, buf + done, len - done, (off_t)(off + done));
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        done += (size_t)r;
+    }
+    close(fd);
+#endif
+    buf[len] = '\0';
+    *out = buf;
+    return 0;
+}
+
+/* Builds the on-disk index of a shard once per run: path -> entry range. The
+ * shard bytes are read into a scratch arena and released immediately, so only
+ * the index (a few hundred bytes per module) stays resident. */
+static Shard *shard_index(CacheDB *db, size_t idx) {
+    Shard *sh = &db->shards[idx];
+    if (sh->indexed) return sh;
+    sh->indexed = true;
+    strmap_init(&sh->by_path, db->arena);
+    sh->loaded = false;
+    sh->on_disk_bytes = 0;
+    sh->live_bytes = 0;
+
+    Arena *tmp = arena_create();
+    char *data = NULL;
+    size_t n = 0;
+    if (read_entire_file(tmp, shard_path(tmp, db, idx), &data, &n) != 0) {
+        arena_destroy(tmp);
+        return sh;
+    }
+    sh->loaded = true;
+    sh->on_disk_bytes = n;
+    size_t off = 0;
+    while (off + 4 <= n) {
+        uint32_t len = 0;
+        memcpy(&len, data + off, 4);
+        if (len < 8 || (size_t)len > n - off - 4) break;   /* torn tail */
+        const unsigned char *raw = (const unsigned char *)data + off + 4;
+        Cur c = {raw, len, 0, true};
+        if (get32(&c) != 0x5A414743u || get32(&c) != ZAG_CACHE_FORMAT) break;
+        char *tag = get_str(&c, tmp);
+        char *spath = get_str(&c, tmp);
+        uint64_t ch = get64(&c);
+        if (!c.ok || !tag || !spath) break;
+        if (strcmp(tag, db->tag) != 0) break;
+        size_t plen = strlen(spath);
+        ShardSlot *slot = (ShardSlot *)strmap_get(&sh->by_path, spath, plen);
+        if (!slot) {
+            slot = (ShardSlot *)arena_calloc(db->arena, sizeof(ShardSlot));
+            strmap_put(&sh->by_path, arena_strndup(db->arena, spath, plen), plen, slot);
+        }
+        slot->off = off + 4;
+        slot->len = len;
+        slot->content_hash = ch;
+        sh->live_bytes += len;
+        off += 4 + len;
+    }
+    arena_destroy(tmp);
+    return sh;
 }
 
 CacheEntry *cache_lookup(CacheDB *db, const char *path, uint64_t content_hash) {
     if (!db->enabled) return NULL;
     db->stats.lookups++;
-    char *ep = entry_path(db->arena, db, path);
+    uint64_t h = zag_hash64(path, strlen(path));
+    Shard *sh = shard_index(db, (size_t)(h & (ZAG_CACHE_SHARDS - 1)));
+    if (!sh->loaded) { db->stats.misses++; return NULL; }
+    ShardSlot *slot = (ShardSlot *)strmap_get(&sh->by_path, path, strlen(path));
+    if (!slot) { db->stats.misses++; return NULL; }
+    if (slot->content_hash != content_hash) { db->stats.misses++; return NULL; }
+
     char *data = NULL;
-    size_t n = 0;
-    if (read_entire_file(db->arena, ep, &data, &n) != 0) {
-        db->stats.misses++;
+    size_t n = slot->len;
+    if (read_range(shard_path(db->arena, db, (size_t)(h & (ZAG_CACHE_SHARDS - 1))),
+                   slot->off, slot->len, db->arena, &data) != 0) {
+        db->stats.corrupt++;
         return NULL;
     }
     if (n < 8 + 4 + 4 + 8) { db->stats.corrupt++; return NULL; }
@@ -506,27 +600,11 @@ bool cache_materialize(CacheDB *db, CacheEntry *e, Module *m, Sem *s) {
 
 /* ---- writing ------------------------------------------------------ */
 
-/* Writes an entry. Entries are self-validating (the last field is a hash of
- * everything above it), so a torn write from a crash is detected on read and
- * the entry is recomputed; that is why this skips the temp-file + rename dance
- * whose two extra syscalls dominated the cost of a cold check on large
- * projects (measured: 63 us per module vs 31 us here). The manifest, which
- * cannot be recomputed from a single file, still uses rename. */
-static int write_entry_file(const char *path, const char *data, size_t len) {
-#if defined(_WIN32)
-    return write_entire_file(path, data, len);
-#else
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return -1;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, data + off, len - off);
-        if (w <= 0) { close(fd); return -1; }
-        off += (size_t)w;
-    }
-    return close(fd) == 0 ? 0 : -1;
-#endif
-}
+/* Entries are self-validating (the last field is a hash of everything above
+ * it), so a torn append is detected on read and the entry is recomputed.
+ * Entries are buffered per shard and the shard is rewritten once at the end of
+ * the run: one file creation per shard instead of one per module. */
+static void shard_flush(CacheDB *db, size_t idx);
 
 bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
                  bool body_capped, DiagEntry *diags, size_t ndiags,
@@ -614,16 +692,113 @@ bool cache_write(CacheDB *db, Module *m, bool body_valid, bool body_ok,
         ok = false;
     } else {
         db->dir_ready = true;
-        char *ep = entry_path(a, db, m->path ? m->path : "");
-        if (write_entry_file(ep, b.data ? b.data : "", b.len) != 0) {
-            db->stats.write_errors++;
-            ok = false;
-        } else {
-            db->stats.writes++;
+        uint64_t h = zag_hash64(m->path ? m->path : "", strlen(m->path ? m->path : ""));
+        size_t idx = (size_t)(h & (ZAG_CACHE_SHARDS - 1));
+        Shard *sh = shard_index(db, idx);
+        const char *ep = m->path ? m->path : "";
+        size_t plen = strlen(ep);
+        if (!db->shard_arena) db->shard_arena = arena_create();
+        if (sh->pending.data == NULL) {
+            sb_init(&sh->pending, db->shard_arena);
+            strmap_init(&sh->pending_path, db->shard_arena);
         }
+        size_t at = sh->pending.len;
+        put32(&sh->pending, (uint32_t)b.len);
+        sb_putn(&sh->pending, b.data ? b.data : "", b.len);
+        ShardSlot *slot = (ShardSlot *)strmap_get(&sh->pending_path, ep, plen);
+        if (!slot) {
+            slot = (ShardSlot *)arena_calloc(db->shard_arena, sizeof(ShardSlot));
+            strmap_put(&sh->pending_path, arena_strndup(db->shard_arena, ep, plen), plen, slot);
+        }
+        slot->off = at + 4;
+        slot->len = b.len;
+        slot->content_hash = m->content_hash;
+        sh->dirty = true;
+        db->stats.writes++;
+        /* Bound the per-run buffer: a shard that grows past the limit is
+         * written out immediately and starts a fresh pending buffer. */
+        if (sh->pending.len > ZAG_CACHE_SHARD_MAX) shard_flush(db, idx);
     }
     arena_release(db->arena, mark);
     return ok;
+}
+
+/* Rewrites one shard: entries already on disk whose path is not superseded by
+ * this run, followed by the entries this run produced. The write goes to a
+ * temporary file and is renamed, so a crash cannot leave a half shard. */
+static void shard_flush(CacheDB *db, size_t idx) {
+    Shard *sh = &db->shards[idx];
+    if (!sh->dirty || sh->pending.len == 0) return;
+    ArenaMark mark = arena_mark(db->arena);
+    Arena *a = db->arena;
+
+    if (mkdir_p(db->dir) != 0 && !dir_exists(db->dir)) {
+        db->stats.write_errors++;
+        arena_release(db->arena, mark);
+        return;
+    }
+    StrBuf out;
+    sb_init(&out, a);
+    if (sh->loaded && sh->on_disk_bytes) {
+        char *old = NULL;
+        size_t n = 0;
+        if (read_entire_file(a, shard_path(a, db, idx), &old, &n) == 0) {
+            size_t off = 0;
+            while (off + 4 <= n) {
+                uint32_t len = 0;
+                memcpy(&len, old + off, 4);
+                if (len < 8 || (size_t)len > n - off - 4) break;
+                const unsigned char *raw = (const unsigned char *)old + off + 4;
+                Cur c = {raw, len, 0, true};
+                if (get32(&c) != 0x5A414743u || get32(&c) != ZAG_CACHE_FORMAT) break;
+                char *tag = get_str(&c, a);
+                char *spath = get_str(&c, a);
+                (void)get64(&c);   /* content hash: the entry checksum covers it */
+                if (!c.ok || !tag || !spath) break;
+                off += 4 + len;
+                if (strcmp(tag, db->tag) != 0) continue;
+                if (strmap_get(&sh->pending_path, spath, strlen(spath))) continue;
+                put32(&out, len);
+                sb_putn(&out, (const char *)raw, len);
+            }
+        }
+    }
+    sb_putn(&out, sh->pending.data, sh->pending.len);
+
+    char *sp = shard_path(a, db, idx);
+    char *tmp = arena_sprintf(a, "%s.tmp", sp);
+    if (write_entire_file(tmp, out.data ? out.data : "", out.len) != 0) {
+        db->stats.write_errors++;
+    } else {
+#if defined(_WIN32)
+        remove(sp);
+#endif
+        if (rename(tmp, sp) != 0) {
+            remove(tmp);
+            db->stats.write_errors++;
+        } else {
+            sh->loaded = true;
+            sh->on_disk_bytes = out.len;
+            sh->indexed = false;      /* stale index: rebuilt on next lookup */
+        }
+    }
+    sh->pending.len = 0;
+    if (db->shard_arena) strmap_init(&sh->pending_path, db->shard_arena);
+    sh->dirty = false;
+    arena_release(db->arena, mark);
+}
+
+void cache_finish(CacheDB *db) {
+    if (!db || !db->enabled) return;
+    for (size_t i = 0; i < ZAG_CACHE_SHARDS; i++)
+        if (db->shards[i].dirty) shard_flush(db, i);
+    arena_destroy(db->shard_arena);
+    db->shard_arena = NULL;
+    for (size_t i = 0; i < ZAG_CACHE_SHARDS; i++) {
+        db->shards[i].pending.data = NULL;
+        db->shards[i].pending.len = db->shards[i].pending.cap = 0;
+        db->shards[i].dirty = false;
+    }
 }
 
 /* ---- manifest ----------------------------------------------------- */

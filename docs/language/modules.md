@@ -32,6 +32,64 @@ File names map directly to module names: `import util;` loads `util.zag`.
 - Duplicate imports are no-ops.
 - A module file may be imported by many files; it is parsed once.
 
+## Struct names are per module
+
+A struct belongs to the module that declares it. Inside that module the
+unqualified name means its own struct; from outside the name is qualified.
+
+`a.zag`:
+
+```zag
+struct Item {
+    v: i32
+}
+
+fn make(n: i32) -> Item {
+    return Item { v: n };
+}
+
+fn get(it: Item) -> i32 {
+    return it.v;
+}
+```
+
+`b.zag`:
+
+```zag
+struct Item {
+    s: str
+}
+
+fn make(s: str) -> Item {
+    return Item { s: s };
+}
+```
+
+`main.zag`:
+
+```zag
+import a;
+import b;
+
+fn main() -> i32 {
+    let x = a.make(7);
+    let y = b.make("hello");
+    let z: a.Item = a.make(3);
+    print(a.get(x));
+    print(z.v);
+    return 0;
+}
+```
+
+Both modules declare `Item` and neither sees the other's. `a.Item` and
+`b.Item` are distinct types, and the qualified form is accepted anywhere a type
+is written: parameter and return types, `let` annotations, `alloc(a.Item, n)`
+and `memory.size_of(a.Item)`.
+
+This is what makes a multi-module program possible when two modules naturally
+want the same node name (two AST modules both defining `Expr`, two backends
+both defining `Slot`). Before v0.0.6 a duplicate struct name was a hard error.
+
 ## Circular imports
 
 A cycle is tolerated and reported as a warning, not an error: every module

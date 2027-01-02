@@ -22,10 +22,10 @@
 //   8 fraction/exponent in non-decimal literal, 9 integer overflow,
 //   10 unrecognized character.
 //
-// Limitations of this first port: numeric literal values and decoded string
-// bytes are not materialized; the differential test compares token kinds,
-// source positions, source text and diagnostics. Those values are the next
-// porting step.
+// Integer literal values are materialized into `ZToken.num` (the parser needs
+// them for array lengths and integer literals). Decoded string bytes are still
+// not materialized: the differential test compares the raw source text of a
+// string token, which is what the AST dump records as well.
 
 import strings;
 
@@ -33,7 +33,8 @@ struct ZToken {
     kind: i32,
     line: i32,
     col: i32,
-    text: str
+    text: str,
+    num: i64
 }
 
 struct TokVec {
@@ -212,7 +213,14 @@ fn cur_col(lx: *mut Lexer) -> i32 {
 
 fn prev_col(lx: *mut Lexer) -> i32 {
     unsafe {
-        return ((*lx).pos - 1 - (*lx).line_start + 1) as i32;
+        mut p: usize = 0;
+        if (*lx).pos > 0 {
+            p = (*lx).pos - 1;
+        }
+        if p >= (*lx).line_start {
+            return (p - (*lx).line_start + 1) as i32;
+        }
+        return 1;
     }
 }
 
@@ -225,6 +233,12 @@ fn cur_line(lx: *mut Lexer) -> i32 {
 fn cur_pos(lx: *mut Lexer) -> usize {
     unsafe {
         return (*lx).pos;
+    }
+}
+
+fn source_len(lx: *mut Lexer) -> usize {
+    unsafe {
+        return len((*lx).src);
     }
 }
 
@@ -291,7 +305,7 @@ fn lex_ident(lx: *mut Lexer, start: usize, line: i32, col: i32) -> ZToken {
     }
     let end = cur_pos(lx);
     let text = slice_at(lx, start, end);
-    return ZToken { kind: keyword_kind(text), line: line, col: col, text: text };
+    return ZToken { kind: keyword_kind(text), line: line, col: col, text: text, num: 0 };
 }
 
 fn lex_number(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVec, mut d: DiagVec) -> LexResult {
@@ -379,6 +393,7 @@ fn lex_number(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVe
     }
     let end = cur_pos(lx);
     let text = slice_at(lx, start, end);
+    let num = value as i64;
     mut kind = 2;
     if is_float {
         kind = 3;
@@ -386,19 +401,19 @@ fn lex_number(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVe
     if bad_base {
         kind = 62;
     }
-    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text });
+    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text, num: num });
     return LexResult { toks: toks, diags: d };
 }
 
 fn lex_string(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVec, mut d: DiagVec) -> LexResult {
     while true {
         if at_end(lx) {
-            d = add_diag(d, 2, line, prev_col(lx));
+            d = add_diag(d, 2, cur_line(lx), prev_col(lx));
             break;
         }
         let c = peek(lx, 0);
         if c == 10 {
-            d = add_diag(d, 3, line, prev_col(lx));
+            d = add_diag(d, 3, cur_line(lx), prev_col(lx));
             break;
         }
         advance(lx);
@@ -407,7 +422,7 @@ fn lex_string(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVe
         }
         if c == 92 {
             if at_end(lx) {
-                d = add_diag(d, 5, line, cur_col(lx));
+                d = add_diag(d, 5, cur_line(lx), cur_col(lx));
                 advance(lx);   /* Stage 0 consumes the sentinel before EOF */
                 return LexResult { toks: toks, diags: d };
             }
@@ -419,17 +434,21 @@ fn lex_string(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVe
                 let h2 = hexval(peek(lx, 0));
                 advance(lx);
                 if h1 < 0 || h2 < 0 {
-                    d = add_diag(d, 4, line, prev_col(lx));
+                    d = add_diag(d, 4, cur_line(lx), prev_col(lx));
                 }
             } else if !(e == 110 || e == 116 || e == 114 || e == 48 || e == 92 || e == 34 || e == 39) {
-                d = add_diag(d, 6, line, prev_col(lx));
+                d = add_diag(d, 6, cur_line(lx), prev_col(lx));
             }
         }
     }
-    let end = cur_pos(lx);
+    mut end = cur_pos(lx);
+    let limit = source_len(lx);
+    if end > limit {
+        end = limit;   /* a truncated \x escape consumes past the end */
+    }
     let text = slice_at(lx, start, end);
     let kind = 4;
-    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text });
+    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text, num: 0 });
     return LexResult { toks: toks, diags: d };
 }
 
@@ -510,7 +529,7 @@ fn lex_op(lx: *mut Lexer, start: usize, line: i32, col: i32, mut toks: TokVec, m
     }
     let end = cur_pos(lx);
     let text = slice_at(lx, start, end);
-    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text });
+    toks = tokvec_push(toks, ZToken { kind: kind, line: line, col: col, text: text, num: 0 });
     return LexResult { toks: toks, diags: d };
 }
 
@@ -523,7 +542,7 @@ fn lex(src: str) -> LexResult {
         if at_end(&mut lx) {
             let line = cur_line(&mut lx);
             let col = cur_col(&mut lx);
-            toks = tokvec_push(toks, ZToken { kind: 0, line: line, col: col, text: "" });
+            toks = tokvec_push(toks, ZToken { kind: 0, line: line, col: col, text: "", num: 0 });
             break;
         }
         let start = cur_pos(&mut lx);

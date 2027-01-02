@@ -14,15 +14,21 @@
 /* Scopes and variable symbols                                          */
 /* ------------------------------------------------------------------ */
 
+/* Scopes are searched linearly over the variables declared in each one.
+ * Names are interned by the parser, so the common case is a pointer compare
+ * with no hashing and no strlen; a scope only falls back to a hash table once
+ * it holds SCOPE_LINEAR_MAX variables, which keeps pathological functions with
+ * hundreds of locals from degrading to a quadratic scan. */
+#define SCOPE_LINEAR_MAX 24
+
 typedef struct Scope {
-    StrMap map;                 /* name -> VarSym* (same scope only) */
     PtrList vars;               /* VarSym* declared in this scope (scratch) */
+    StrMap map;                 /* built once vars.count exceeds SCOPE_LINEAR_MAX */
     struct Scope *parent;
 } Scope;
 
 static Scope *scope_push(Sem *s) {
     Scope *sc = (Scope *)arena_calloc(s->arena, sizeof(Scope));
-    strmap_init(&sc->map, s->scratch ? s->scratch : s->arena);
     ptrlist_init(&sc->vars, s->scratch ? s->scratch : s->arena);
     sc->parent = s->scope;
     s->scope = sc;
@@ -35,18 +41,27 @@ static Scope *scope_pop(Sem *s) {
     return sc;
 }
 
+static VarSym *scope_find_here(Scope *sc, const char *name) {
+    if (sc->map.cap)
+        return (VarSym *)strmap_get_cstr(&sc->map, name);
+    for (size_t i = 0; i < sc->vars.count; i++) {
+        VarSym *v = (VarSym *)sc->vars.items[i];
+        if (v->name == name || strcmp(v->name, name) == 0) return v;
+    }
+    return NULL;
+}
+
 static VarSym *scope_find_local(Scope *sc, const char *name) {
-    while (sc) {
-        VarSym *v = (VarSym *)strmap_get_cstr(&sc->map, name);
+    for (; sc; sc = sc->parent) {
+        VarSym *v = scope_find_here(sc, name);
         if (v) return v;
-        sc = sc->parent;
     }
     return NULL;
 }
 
 static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Loc loc, bool is_param) {
     /* duplicate declaration in the SAME scope */
-    VarSym *prev = (VarSym *)strmap_get_cstr(&s->scope->map, name);
+    VarSym *prev = scope_find_here(s->scope, name);
     if (prev) {
         diag_error(s->diag, loc, "duplicate declaration of '%s' in the same scope", name);
         diag_hint(s->diag, "first declared at %s:%d:%d",
@@ -60,7 +75,15 @@ static VarSym *scope_declare(Sem *s, const char *name, Type *ty, bool is_mut, Lo
     v->is_param = is_param;
     v->loc = loc;
     ptrlist_push(&s->scope->vars, v);
-    strmap_put(&s->scope->map, name, strlen(name), v);
+    if (s->scope->map.cap) {
+        strmap_put(&s->scope->map, name, strlen(name), v);
+    } else if (s->scope->vars.count > SCOPE_LINEAR_MAX) {
+        strmap_init(&s->scope->map, s->scratch ? s->scratch : s->arena);
+        for (size_t i = 0; i < s->scope->vars.count; i++) {
+            VarSym *w = (VarSym *)s->scope->vars.items[i];
+            strmap_put(&s->scope->map, w->name, strlen(w->name), w);
+        }
+    }
     return v;
 }
 
@@ -127,6 +150,26 @@ StructDecl *sem_find_struct(Sem *s, const char *name) {
     return (StructDecl *)strmap_get_cstr(&s->struct_map, name);
 }
 
+/* Struct lookup that honours the module namespace: a module's own structs are
+ * found by their qualified name first, then the root module's structs by their
+ * plain name. Without this, two modules could not both declare a struct with
+ * the same name, which makes a multi-module compiler impossible to write. */
+static StructDecl *find_struct(Sem *s, const char *name) {
+    if (s->cur_module && s->cur_module[0]) {
+        StructDecl *sd = sem_find_struct(s, arena_concat3(s->arena, s->cur_module, ".", name));
+        if (sd) return sd;
+    }
+    return sem_find_struct(s, name);
+}
+
+/* Type name written as an argument: `T` or the qualified `module.T`. */
+static const char *type_arg_name(Sem *s, Expr *a0) {
+    if (a0->kind == EX_IDENT) return a0->u.ident.name;
+    if (a0->kind == EX_FIELD && a0->u.field.base->kind == EX_IDENT)
+        return arena_concat3(s->arena, a0->u.field.base->u.ident.name, ".", a0->u.field.name);
+    return NULL;
+}
+
 static void register_fn(Sem *s, FnDecl *fd) {
     bool inserted = false;
     FnDecl *other = (FnDecl *)strmap_put_or_get(&s->fn_map, fd->qualname,
@@ -148,14 +191,17 @@ static void register_fn(Sem *s, FnDecl *fd) {
 }
 
 static void register_struct(Sem *s, StructDecl *sd) {
-    bool inserted = false;
-    StructDecl *other = (StructDecl *)strmap_put_or_get(&s->struct_map, sd->name,
-                                                        strlen(sd->name), sd, &inserted);
-    if (!inserted && other != sd) {
-        diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->name);
-        diag_hint(s->diag, "first declared at %s:%d:%d",
-                  other->loc.file ? other->loc.file : "?", other->loc.line, other->loc.col);
-        return;
+    bool is_module = sd->qualname && strcmp(sd->qualname, sd->name) != 0;
+    if (!is_module) {
+        bool inserted = false;
+        StructDecl *other = (StructDecl *)strmap_put_or_get(&s->struct_map, sd->name,
+                                                            strlen(sd->name), sd, &inserted);
+        if (!inserted && other != sd) {
+            diag_error(s->diag, sd->loc, "duplicate struct '%s'", sd->name);
+            diag_hint(s->diag, "first declared at %s:%d:%d",
+                      other->loc.file ? other->loc.file : "?", other->loc.line, other->loc.col);
+            return;
+        }
     }
     if (s->nstructs == s->structs_cap) {
         size_t ncap = s->structs_cap ? s->structs_cap * 2 : 16;
@@ -165,7 +211,7 @@ static void register_struct(Sem *s, StructDecl *sd) {
         s->structs_cap = ncap;
     }
     s->structs[s->nstructs++] = sd;
-    if (sd->qualname && strcmp(sd->qualname, sd->name) != 0) {
+    if (is_module) {
         bool ins2 = false;
         StructDecl *q = (StructDecl *)strmap_put_or_get(&s->struct_map, sd->qualname,
                                                         strlen(sd->qualname), sd, &ins2);
@@ -187,7 +233,7 @@ static Type *resolve_type(Sem *s, Type *t, StructDecl *owner);
 
 static Type *resolve_struct_type(Sem *s, Type *t, StructDecl *owner) {
     if (t->sdecl) return t;                      /* already resolved */
-    StructDecl *sd = sem_find_struct(s, t->name_hint);
+    StructDecl *sd = find_struct(s, t->name_hint);
     if (!sd) {
         Loc l = t->loc_hint.file ? t->loc_hint : (owner ? owner->loc : loc_make(NULL, 0, 0));
         diag_error(s->diag, l, "unknown type '%s'", t->name_hint);
@@ -337,15 +383,16 @@ static Type *check_builtin_call(Sem *s, Expr *e, int which) {
         }
         /* first argument is a type name */
         Expr *a0 = e->u.call.args[0];
-        if (a0->kind != EX_IDENT) {
+        const char *tname = type_arg_name(s, a0);
+        if (!tname) {
             diag_error(s->diag, a0->loc, "the first argument to alloc must be a type name");
             return NULL;
         }
-        Type *elem = type_from_name(s->arena, a0->u.ident.name);
+        Type *elem = type_from_name(s->arena, tname);
         if (!elem) {
-            StructDecl *sd = sem_find_struct(s, a0->u.ident.name);
+            StructDecl *sd = find_struct(s, tname);
             if (!sd) {
-                diag_error(s->diag, a0->loc, "unknown type '%s' in alloc", a0->u.ident.name);
+                diag_error(s->diag, a0->loc, "unknown type '%s' in alloc", tname);
                 return NULL;
             }
             elem = ty_struct(s->arena, sd);
@@ -415,18 +462,18 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
         if (!strcmp(name, "alloc")) { e->builtin = BI_ALLOC;  return check_builtin_call(s, e, BI_ALLOC); }
         if (!strcmp(name, "free"))  { e->builtin = BI_FREE;   return check_builtin_call(s, e, BI_FREE); }
 
-        /* shadowed by a local variable? variables cannot be called */
-        VarSym *shadow = scope_find_local(s->scope, name);
-        FnDecl *fd = sem_find_fn(s, name);
-        /* Inside an imported module, unqualified calls resolve against that
-         * module first; names of other modules stay reachable qualified. */
-        if (!fd && s->cur_module && s->cur_module[0]) {
-            char qbuf[1024];
-            int qn = snprintf(qbuf, sizeof qbuf, "%s.%s", s->cur_module, name);
-            if (qn > 0 && (size_t)qn < sizeof qbuf) fd = sem_find_fn(s, qbuf);
-        }
+        /* Inside a module, unqualified calls resolve against that module
+         * first, then the root module; other modules stay reachable only
+         * qualified. */
+        FnDecl *fd = NULL;
+        if (s->cur_module && s->cur_module[0])
+            fd = sem_find_fn(s, arena_concat3(s->arena, s->cur_module, ".", name));
+        if (!fd) fd = sem_find_fn(s, name);
         if (!fd) {
             diag_error(s->diag, e->loc, "unknown function '%s'", name);
+            /* walked only on the error path: every call would otherwise scan
+             * the whole scope chain to build a hint it usually never prints */
+            VarSym *shadow = scope_find_local(s->scope, name);
             if (shadow)
                 diag_hint(s->diag, "'%s' names a local variable here", name);
             else
@@ -445,10 +492,11 @@ static Type *check_call(Sem *s, Expr *e, Type *expected) {
         /* memory.size_of(TYPE): compile-time intrinsic */
         if (!strcmp(mod, "memory") && !strcmp(fname, "size_of") && e->u.call.nargs == 1) {
             Expr *a0 = e->u.call.args[0];
-            if (a0 && a0->kind == EX_IDENT) {
-                Type *ty = type_from_name(s->arena, a0->u.ident.name);
+            const char *tname = a0 ? type_arg_name(s, a0) : NULL;
+            if (tname) {
+                Type *ty = type_from_name(s->arena, tname);
                 if (!ty) {
-                    StructDecl *sd = sem_find_struct(s, a0->u.ident.name);
+                    StructDecl *sd = find_struct(s, tname);
                     if (sd) ty = ty_struct(s->arena, sd);
                 }
                 if (ty && !type_is_void(ty)) {
@@ -578,6 +626,11 @@ static Type *check_field(Sem *s, Expr *e, Type *expected) {
         return NULL;
     }
     StructDecl *sd = base->sdecl;
+    if (!sd) {
+        /* a named type that failed to resolve must not crash the compiler */
+        diag_error(s->diag, e->loc, "unresolved struct type '%s'", type_name(base));
+        return NULL;
+    }
     for (size_t i = 0; i < sd->nfields; i++) {
         if (!strcmp(sd->fields[i]->name, e->u.field.name)) {
             e->s.field = sd->fields[i];
@@ -595,7 +648,7 @@ static Type *check_field(Sem *s, Expr *e, Type *expected) {
 }
 
 static Type *check_struct_lit(Sem *s, Expr *e, Type *expected) {
-    StructDecl *sd = sem_find_struct(s, e->u.structlit.struct_name);
+    StructDecl *sd = find_struct(s, e->u.structlit.struct_name);
     if (!sd) {
         diag_error(s->diag, e->loc, "unknown struct '%s' in struct literal", e->u.structlit.struct_name);
         return NULL;
@@ -1310,18 +1363,25 @@ void sem_register_module(Sem *s, Module *m) {
     strmap_put(&s->module_map, m->name, strlen(m->name), (void *)1);
 }
 
+static void resolve_fn_sig(Sem *s, FnDecl *fd) {
+    for (size_t j = 0; j < fd->nparams; j++) {
+        Type *r = resolve_type(s, fd->params[j]->ty, NULL);
+        if (r) fd->params[j]->ty = r;
+    }
+    Type *r = resolve_type(s, fd->ret, NULL);
+    if (r) fd->ret = r;
+}
+
+/* Signature types are resolved in the namespace of the module that declares
+ * them, so a module can name its own structs without qualifying them. */
 void sem_resolve_module(Sem *s, Module *m) {
+    const char *prev = s->cur_module;
+    s->cur_module = m->name;
     for (size_t i = 0; i < m->nstructs; i++)
         resolve_struct_decl(s, m->structs[i]);
-    for (size_t i = 0; i < m->nfns; i++) {
-        FnDecl *fd = m->fns[i];
-        for (size_t j = 0; j < fd->nparams; j++) {
-            Type *r = resolve_type(s, fd->params[j]->ty, NULL);
-            if (r) fd->params[j]->ty = r;
-        }
-        Type *r = resolve_type(s, fd->ret, NULL);
-        if (r) fd->ret = r;
-    }
+    for (size_t i = 0; i < m->nfns; i++)
+        resolve_fn_sig(s, m->fns[i]);
+    s->cur_module = prev;
 }
 
 void sem_register_root(Sem *s, Module *m) {
@@ -1365,17 +1425,15 @@ void sem_register_program(Sem *s, Program *prog) {
 }
 
 void sem_resolve_types(Sem *s) {
+    for (size_t i = 0; s->mods && i < s->mods->nloaded; i++)
+        sem_resolve_module(s, s->mods->loaded[i]);
+    const char *prev = s->cur_module;
+    s->cur_module = NULL;
+    for (size_t i = 0; i < s->nfns; i++)
+        resolve_fn_sig(s, s->fns[i]);
     for (size_t i = 0; i < s->nstructs; i++)
         resolve_struct_decl(s, s->structs[i]);
-    for (size_t i = 0; i < s->nfns; i++) {
-        FnDecl *fd = s->fns[i];
-        for (size_t j = 0; j < fd->nparams; j++) {
-            Type *r = resolve_type(s, fd->params[j]->ty, NULL);
-            if (r) fd->params[j]->ty = r;
-        }
-        Type *r = resolve_type(s, fd->ret, NULL);
-        if (r) fd->ret = r;
-    }
+    s->cur_module = prev;
 }
 
 void sem_resolve_ast(Sem *s, Program *p) {

@@ -31,6 +31,7 @@ typedef struct {
     const char *module_name;
     Program *prog;
     bool no_struct_lit;   /* true while parsing if/while conditions etc. */
+    bool headers_only;    /* skip function bodies, record their token index */
     InternSlot icache[64];/* recent identifier interning results */
 } Parser;
 
@@ -51,6 +52,24 @@ static void synchronize(Parser *p, const TokKind *stops, size_t nstops) {
         for (size_t i = 0; i < nstops; i++)
             if (cur(p)->kind == stops[i]) return;
         advance(p);
+    }
+}
+
+/* Two-phase parsing: skip a balanced '{ ... }' without building statements.
+ * Braces only appear as tokens, never inside a string, so counting is exact. */
+static void skip_block_tokens(Parser *p, Token *lbrace) {
+    if (!check(p, TOK_LBRACE)) {
+        diag_error(p->diag, lbrace->loc, "expected '{' to begin function body, found %s",
+                   tok_kind_name(lbrace->kind));
+        return;
+    }
+    int depth = 0;
+    for (;;) {
+        TokKind k = cur(p)->kind;
+        if (k == TOK_EOF) return;
+        advance(p);
+        if (k == TOK_LBRACE) depth++;
+        else if (k == TOK_RBRACE && --depth == 0) return;
     }
 }
 
@@ -98,6 +117,19 @@ static Type *parse_type(Parser *p) {
     if (t->kind == TOK_IDENT) {
         advance(p);
         char *name = intern_text(p, t->text, t->text_len);
+        /* qualified type name `module.Type`: resolved by qualified name in
+         * semantic analysis, exactly like a local struct name */
+        if (check(p, TOK_DOT) && check2(p, TOK_IDENT)) {
+            advance(p); /* '.' */
+            Token *nt = advance(p);
+            Type *q = (Type *)arena_calloc(p->arena, sizeof(Type));
+            q->kind = TY_STRUCT;
+            q->sdecl = NULL;
+            q->name_hint = arena_sprintf(p->arena, "%s.%s", name,
+                                         intern_text(p, nt->text, nt->text_len));
+            q->loc_hint = t->loc;
+            return q;
+        }
         Type *prim = type_from_name(p->arena, name);
         if (prim) return prim;
         /* named (struct) type; resolved during semantic analysis */
@@ -910,6 +942,11 @@ static FnDecl *parse_fn(Parser *p, bool is_extern) {
         return fd;
     }
 
+    if (p->headers_only) {
+        fd->body_tok = (uint32_t)p->pos;
+        skip_block_tokens(p, cur(p));
+        return fd;
+    }
     fd->body = parse_block_stmts(p, "function body");
     return fd;
 }
@@ -919,9 +956,9 @@ Program *parse_tokens(Arena *arena, TokList *toks, const char *filename,
     return parse_tokens_into(arena, arena, toks, filename, module_name, diag);
 }
 
-Program *parse_tokens_into(Arena *arena, Arena *body, TokList *toks,
-                          const char *filename, const char *module_name,
-                          Diag *diag) {
+static Program *parse_tokens_impl(Arena *arena, Arena *body, TokList *toks,
+                                 const char *filename, const char *module_name,
+                                 Diag *diag, bool headers_only) {
     types_init(arena);
     Parser p;
     memset(&p, 0, sizeof p);
@@ -933,6 +970,7 @@ Program *parse_tokens_into(Arena *arena, Arena *body, TokList *toks,
     p.diag = diag;
     p.filename = filename;
     p.module_name = module_name;
+    p.headers_only = headers_only;
     p.prog = program_new(arena, filename, module_name);
 
     while (!check(&p, TOK_EOF)) {
@@ -978,4 +1016,32 @@ Program *parse_tokens_into(Arena *arena, Arena *body, TokList *toks,
         synchronize(&p, stops, 4);
     }
     return p.prog;
+}
+
+Program *parse_tokens_into(Arena *arena, Arena *body, TokList *toks,
+                          const char *filename, const char *module_name,
+                          Diag *diag) {
+    return parse_tokens_impl(arena, body, toks, filename, module_name, diag, false);
+}
+
+Program *parse_tokens_headers(Arena *arena, TokList *toks, const char *filename,
+                             const char *module_name, Diag *diag) {
+    return parse_tokens_impl(arena, arena, toks, filename, module_name, diag, true);
+}
+
+bool parse_fn_body(Arena *decl_arena, Arena *body, TokList *toks, FnDecl *fd,
+                   const char *filename, const char *module_name, Diag *diag) {
+    if (!fd || fd->body_tok == 0 || fd->body_tok >= toks->count) return false;
+    Parser p;
+    memset(&p, 0, sizeof p);
+    p.toks = toks->toks;
+    p.count = toks->count;
+    p.pos = fd->body_tok;
+    p.arena = decl_arena;   /* identifiers interned with the declarations */
+    p.body = body;
+    p.diag = diag;
+    p.filename = filename;
+    p.module_name = module_name;
+    fd->body = parse_block_stmts(&p, "function body");
+    return fd->body != NULL;
 }

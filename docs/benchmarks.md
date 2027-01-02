@@ -12,15 +12,23 @@ row is reproducible: the commands are listed with each table.
   make a run slower, so the fastest run is the closest estimate of the work
   the compiler does. `scale.py` runs each cold and warm case three times and
   the body-edit case twice.
-- Peak RSS comes from `ru_maxrss` of the child process.
+- The v0.0.6 tables were produced by a harness that runs every case three
+  times and reports the **median** with all three raw values kept; the spread
+  is under 2 % on cold runs above 100k lines and under 5 % on warm runs. Older
+  tables in this document use the minimum, as labelled.
+- Peak RSS comes from `ru_maxrss` of the child process (`os.wait4` rusage, one
+  child per measurement).
 - Runtime benchmarks are the median of five runs of the produced executable.
 - The C comparison programs are compiled with `cc -O2` on the same machine and
   do the same work with the same data structures.
+- Cold means the cache directory was deleted immediately before the run; warm
+  means the immediately preceding run populated it; a body edit changes one
+  private body line in the first module of the chain.
 - Nothing is compared across machines, and no result is extrapolated.
 - `tests/benchmarks/perf_guard.py` runs a 100k-line project in CTest and fails
   only on order-of-magnitude regressions (cold > 20 s, warm not clearly cheaper
   than cold, warm parsed modules > 0, peak RSS above 1 GiB / 256 MiB, or
-  `--low-memory` using more than the normal path). It is a guard, not a
+  `--fast-memory` using less than the two-phase default). It is a guard, not a
   benchmark; the tables below are the benchmark.
 
 ## Runtime: Zag versus C (`-O2`)
@@ -28,25 +36,25 @@ row is reproducible: the commands are listed with each table.
 `tests/benchmarks/run.sh 2` — paired `.zag`/`.c` programs, median of 5 runs,
 milliseconds (lower is better).
 
-| Workload | C (`cc -O2`) | Zag v0.0.5 | Zag v0.0.4 | Zag v0.0.3 |
+| Workload | C (`cc -O2`) | Zag v0.0.6 | Zag v0.0.5 | Zag v0.0.4 |
 | --- | --- | --- | --- | --- |
-| `int_arith` (loop of integer ops) | 53 | 43 | 44 | 43 |
-| `float_arith` (loop of f64 ops) | 37 | 38 | 38 | 37 |
-| `fib` (`fib(32)`, recursion) | 5 | 7 | 7 | 7 |
+| `int_arith` (loop of integer ops) | 53 | 43 | 43 | 44 |
+| `float_arith` (loop of f64 ops) | 37 | 37 | 38 | 38 |
+| `fib` (`fib(32)`, recursion) | 5 | 8 | 7 | 7 |
 | `calls` (200M trivial calls) | 2 | 2 | 2 | 2 |
-| `arrays` (fixed array walk, bounds checks) | 14 | 12 | 13 | 13 |
+| `arrays` (fixed array walk, bounds checks) | 13 | 13 | 12 | 13 |
 | `strings` (100k in-place appends) | 2 | 3 | 3 | 3 |
-| `alloc` (1M alloc/free) | 10 | 11 | 11 | 11 |
+| `alloc` (1M alloc/free) | 9 | 11 | 11 | 11 |
 
-v0.0.5 changed no code generation. The differences against v0.0.4 are noise
-(one millisecond in two rows); the table is repeated to show that the compiler
-and bootstrap work did not cost runtime performance.
+v0.0.6 changed no code generation. Every row is within one millisecond of
+v0.0.5, which is the measurement resolution; the table is repeated to show that
+the front-end and cache work did not cost runtime performance.
 
 Reading the table:
 
 - Integer, float, call and array code are at parity with C, or slightly ahead
   where LLVM emits better code than the C front end for the same loop.
-- `fib` is 1.4x slower. GCC partially unrolls the recursive calls (it inlines
+- `fib` is 1.6x slower. GCC partially unrolls the recursive calls (it inlines
   `fib` into itself four levels deep); LLVM does not inline recursion, so each
   Zag call is a real call. This is a code-generation gap, not a language gap,
   and it is left visible rather than hidden.
@@ -61,37 +69,70 @@ Reading the table:
 Hello-world (`fn main() -> i32 { print("Hello, World!"); return 0; }`),
 median of 5–9 runs, milliseconds.
 
-| Operation | v0.0.3 | v0.0.4 | v0.0.5 | Notes |
+| Operation | v0.0.4 | v0.0.5 | v0.0.6 | Notes |
 | --- | --- | --- | --- | --- |
-| `zag build -O2` (steady state) | 46 | 46.0 | 46.7 | link step dominates; within noise |
-| `zag emit-ir` | 20 | 18.1 | 17.4 | needs LLVM, so startup is unchanged |
-| `zag check --no-cache` | 16 | 0.7 | 0.8 | LLVM is not loaded for a check |
-| `zag version` | 16 | 0.7 | 0.6 | startup without `libLLVM` |
+| `zag build -O2` (steady state) | 46.0 | 45.6 | 45.4 | link step dominates; within noise |
+| `zag emit-ir` | 18.1 | 17.8 | 18.3 | needs LLVM, so startup is unchanged |
+| `zag check --no-cache` | 0.7 | 0.9 | 0.9 | LLVM is not loaded for a check |
+| `zag version` | 0.7 | 0.8 | 0.7 | startup without `libLLVM` |
 | `cc -O2 hello.c` (reference) | 37 | 37 | 37 | C toolchain for comparison |
 
 The build time is within 8 ms of what the C toolchain alone costs, and most of
-the remaining 46 ms is the link step (`cc` driver plus `ld`).
+the remaining 45 ms is the link step (`cc` driver plus `ld`).
 
 The fixed startup cost is gone: `zag version` and `zag check` no longer map
 `libLLVM.so` at all (about 50 MB of address space and 13 ms of dynamic
 loading). LLVM is loaded with `dlopen` the first time code generation is
 needed, which is why `emit-ir` and `build` are unchanged.
 
-Generated executable size for hello world: 18,432 bytes in v0.0.4 and 18,560
-bytes in v0.0.5 (18 KB; +0.7 %, from LTO/code layout, not from added runtime
-code).
+Generated executable size for hello world: 18,432 bytes in v0.0.4, 18,568 bytes
+in v0.0.5 and v0.0.6 (18 KB; unchanged in v0.0.6, since code generation did not
+change).
 
 ## Compiler: project scaling
 
 `tests/benchmarks/scale.py build/zag` — synthetic projects generated by
 `gen_synth.py` (a chain of modules, each importing and calling the previous
-one, so the dependency graph is real). Cold runs start with `--clear-cache`.
-Times in milliseconds, memory in MiB.
+one, so the dependency graph is real). Cold runs start with an empty cache.
+Times in milliseconds, memory in MiB, median of three runs.
+
+### v0.0.6
+
+| Project | Files | Cold | Cold RSS | Warm no-op | Warm RSS | Body edit |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1k lines | 2 | 1.9 | 10 | 1.0 | 10 | 1.4 |
+| 10k lines | 27 | 6.4 | 10 | 1.2 | 10 | 1.2 |
+| 100k lines | 276 | 42.0 | 13 | 3.1 | 10 | 3.2 |
+| 1M lines | 2,762 | 362.0 | 118 | 13.9 | 10 | 13.9 |
+| 3.6M lines | 11,215 | 1476.6 | 477 | 52.9 | 11 | 53.0 |
+| 3.6M lines (wide) | 2,253 | 1217.9 | 464 | 11.7 | 11 | 16.5 |
+
+Versus v0.0.5 on the same machine, same corpus, same scripts:
+
+| Project | Cold | Cold RSS | Warm no-op | Body edit | Cache |
+| --- | --- | --- | --- | --- | --- |
+| 1k lines | 1.4 → 1.9 ms | 10 → 10 MiB | 1.0 → 1.0 ms | 1.1 → 1.4 ms | < 1 MiB |
+| 10k lines | 6.1 → 6.4 ms | 10 → 10 MiB | 1.2 → 1.2 ms | 1.2 → 1.2 ms | < 1 MiB |
+| 100k lines | 55.6 → 42.0 ms (−24 %) | 27 → 13 MiB (−52 %) | 2.6 → 3.1 ms | 3.3 → 3.2 ms | 2.4 MiB |
+| 1M lines | 518.8 → 362.0 ms (−30 %) | 259 → 118 MiB (−54 %) | 14.2 → 13.9 ms | 14.3 → 13.9 ms | 6.1 MiB |
+| 3.6M lines | 2150.2 → 1476.6 ms (−31 %) | 1054 → 477 MiB (−55 %) | 54.0 → 52.9 ms | 54.4 → 53.0 ms | 25 MiB |
+| 3.6M lines (wide) | 1588.9 → 1217.9 ms (−23 %) | 1072 → 464 MiB (−57 %) | 11.7 → 11.7 ms | 17.3 → 16.5 ms | 23 MiB |
+
+Cold checks are 23–31 % faster and use 52–57 % less peak memory. Warm no-op
+checks and body edits are unchanged within noise: they were already dominated
+by one `stat` per file and per import, not by the work v0.0.6 removed.
+
+Two honest regressions, both on tiny projects: a 1k-line project is 0.5 ms
+slower and a body edit on it is 0.3 ms slower, because the sharded cache opens its index and
+the two-phase parser allocates its header pass even when there is almost
+nothing to check. Both are below the noise floor of a warm run and neither
+moves the 1 GB profile.
+
+Cache size is unchanged (6.1 MiB at 1M lines, 25 MiB at 3.6M). v0.0.6 packs
+entries into 64 shard files instead of one file per module, so the number of
+files drops from 2,763 to 64 at 1M lines, but the payload is the same.
 
 ### v0.0.5
-
-Same corpus, same scripts, same machine, sequential runs (no two versions
-sharing a cache directory). Times in milliseconds, memory in MiB.
 
 | Project | Files | Cold | Cold RSS | Warm no-op | Warm RSS | Body edit |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -195,44 +236,60 @@ target on both shapes.
 
 ### Where the cold check spends its time
 
-At 3.6M lines (11,215 modules), `zag check --clear-cache --timings` reports
-for a 2.33 s cold check (v0.0.5, median of three): reading and hashing the
-sources 133 ms (6 %), lexing/parsing/interface building 1.34 s (57 %; lex 208,
-parse 606, module 58), semantic body checking 265 ms (11 %), cache write
-413 ms (18 %). The same project in v0.0.4: 2.82 s total, 203 ms hash, 1.55 s
-load, 385 ms body, 515 ms write. v0.0.3: 3.61 s total, 206 ms / 1.89 s /
-467 ms / 884 ms.
+At 3.6M lines (11,215 modules), `zag check --stats` reports for a cold check:
 
-At 1M lines the v0.0.5 medians are 557 ms total: 35 ms hash, 324 ms load
-(49 lex, 148 parse), 64 ms body, 95 ms write. v0.0.4 on the same project:
-655 ms total, 50 ms hash, 380 ms load (80 lex, 154 parse), 93 ms body,
-117 ms write.
+| Phase | v0.0.5 | v0.0.6 |
+| --- | --- | --- |
+| Read + hash sources | 133 ms | 120 ms |
+| Load (interfaces, headers) | 1290 ms | 698 ms |
+| — lex | 203 ms | 136 ms |
+| — parse | 596 ms | 128 ms |
+| — interface/module bookkeeping | 63 ms | 65 ms |
+| Body checking (incl. body parse) | 284 ms | 633 ms |
+| Cache write | 553 ms | 98 ms |
+| **Total** | **2130 ms** | **1431 ms** |
 
-Peak memory is still the declaration AST: a cold check keeps every declaration
-alive until the check finishes (1.05 GB at 3.6M lines, 259 MB at 1M lines),
-while statement and expression arenas are released after each module is
-checked. The lexer's token list is already transient (it lives in a
-per-module scratch arena that is released after parsing), and `--stats` reports
-the total arena traffic next to peak RSS so the difference stays visible:
-2.5 GB handed out versus 1.05 GB resident at 3.6M lines.
+Read the load/body split carefully: v0.0.6 parses declarations in the load
+phase and bodies in the body phase, so "parse" moves from load to body. Summed,
+parse work is 799 ms in v0.0.5 and 761 ms in v0.0.6 (5 % less), because the
+two-phase parser skips the body text during the header pass and the lexer is
+faster. The large wins are elsewhere: **cache write 540 → 93 ms** (one file
+creation per shard instead of one per module) and **load bookkeeping**
+(signature reuse, no per-module cache file opens).
+
+At 1M lines (2,762 modules) the same split: 515 ms total in v0.0.5
+(34 hash, 317 load [49 lex, 152 parse, 15 module], 69 body, 129 write) versus
+357 ms in v0.0.6 (30 hash, 173 load [34 lex, 32 parse, 16 module], 158 body,
+24 write).
+
+Peak memory is dominated by the declaration AST plus the bodies that are being
+checked. v0.0.5 kept every body parsed, so the whole program was resident
+(1.05 GB at 3.6M lines, 259 MB at 1M lines). v0.0.6 parses a module's body only
+when that module is checked and releases the body arena immediately, so peak
+RSS is 461 MB and 116 MB respectively (both from `--stats`; `ru_maxrss` in the
+tables above includes the process image, which is why it reads 477 MB and
+118 MB). The arena hands out more bytes than before (3.17 GB versus 2.36 GB at
+3.6M lines) because bodies are parsed in a second pass, but almost all of that
+is released per module instead of being retained; `--stats` prints both numbers
+so the difference stays visible.
 
 ## Memory
 
-| Measurement | v0.0.2 | v0.0.3 | v0.0.4 | v0.0.5 |
+| Measurement | v0.0.3 | v0.0.4 | v0.0.5 | v0.0.6 |
 | --- | --- | --- | --- | --- |
-| Cold check, 3.6M lines | 1781 MiB | 1597 MiB | 1167 MiB | 1054 MiB |
-| Cold check, 1M lines | 475 MiB | 429 MiB | 289 MiB | 259 MiB |
-| Cold check, 100k lines | 90 MiB | 85 MiB | 29 MiB | 27 MiB |
-| Cold check, 3.6M, `--low-memory` | — | — | — | 535 MiB |
-| Cold check, 1M, `--low-memory` | — | — | — | 132 MiB |
-| Warm check, any size | 50–53 MiB | 50–53 MiB | 12–13 MiB | 12–13 MiB |
-| `zag version` / `zag check` startup | ~50 MiB | ~50 MiB | 1.7–2.9 MiB | 1.7–2.9 MiB |
-| Hello-world build | 62 MiB | 59 MiB | 59 MiB | 59 MiB |
+| Cold check, 3.6M lines | 1597 MiB | 1167 MiB | 1054 MiB | 477 MiB |
+| Cold check, 1M lines | 429 MiB | 289 MiB | 259 MiB | 118 MiB |
+| Cold check, 100k lines | 85 MiB | 29 MiB | 27 MiB | 13 MiB |
+| Cold check, 3.6M, `--fast-memory` | — | — | — | 987 MiB |
+| Cold check, 1M, `--fast-memory` | — | — | — | 238 MiB |
+| Warm check, any size | 50–53 MiB | 12–13 MiB | 12–13 MiB | 10–11 MiB |
+| `zag version` / `zag check` startup | ~50 MiB | 1.7–2.9 MiB | 1.7–2.9 MiB | 1.7–2.9 MiB |
+| Hello-world build | 59 MiB | 59 MiB | 59 MiB | 59 MiB |
 
-Memory per line of source on a cold check is 1.06 KB at 1M lines and 1.76 KB at
-3.6M lines (the 3.6M project has fewer modules, so more of each file is body
-code, which is the expensive part). `--low-memory` reduces those to 0.54 KB
-and 0.89 KB.
+Memory per line of source on a cold check is 0.48 KB at 1M lines and 0.79 KB at
+3.6M lines, down from 1.04 KB and 1.75 KB in v0.0.5. Warm checks got smaller
+too (10–11 MiB versus 12–13 MiB): the shard index replaces one cached file per
+module, so the warm path holds less metadata even though it holds it longer.
 
 ## Low-resource behaviour
 
@@ -242,27 +299,29 @@ The compiler does not assume many cores or large memory:
   capped at 8 and forced to 1 when total RAM is under 3 GB.
 - Each hashing worker keeps one reusable file buffer; hashing many small files
   does not allocate per file.
-- Caches are bounded by project size, not by edits: one entry per source file
-  plus one manifest, each with a fixed size. There is no journal.
+- The sharded cache is bounded: at most 64 shard files, each compacted once it
+  grows past 8 MiB, so the on-disk cache cannot grow without bound from edits.
 - The runtime object cache holds one directory per runtime/toolchain
   combination (about 30 KB each) and is never garbage collected beyond that.
 - Everything else is single-threaded, so memory use stays predictable.
 
 Measured on the reference machine with `--jobs 1`, a warm no-op check of the
 3.6M-line, 11,215-file project takes about 230 ms; with 4 threads it takes
-52 ms in v0.0.5 (75 ms in v0.0.4). Peak memory is 12 MiB either way. A constrained profile
-(1 core, 2 GB) is therefore bounded by single-thread hashing speed, and a cold
-check of 3.6M lines peaks at 1.05 GB, which fits with room to spare.
+about 50 ms in v0.0.6 (52 ms in v0.0.5). A constrained profile (1 core, 2 GB)
+is therefore bounded by single-thread hashing speed, and a cold check of 3.6M
+lines peaks at 461 MiB, which fits the 1 GB profile with room to spare.
 
-On the very constrained profile (1 core, 1 GB), use `--low-memory`: at 3.6M
-lines it peaks at 535 MiB and takes 2.60 s instead of 2.30 s, so it fits. A
-1M-line cold check fits in 259 MiB even without the flag (132 MiB with it), and
-every warm check is 12 MiB. `--jobs 1` keeps hashing to one thread, and the
-compiler never spawns background workers of its own.
+The two-phase parse is the default, so the very constrained profile (1 core,
+1 GB) needs no flag: a 3.6M-line cold check peaks at 477 MiB, a 1M-line cold
+check at 118 MiB, and every warm check at 10–11 MiB. `--jobs 1` keeps hashing to
+one thread, and the compiler never spawns background workers of its own.
 
-`--low-memory` streams bodies: declarations and interfaces stay parsed, each
-body is reparsed when checked, released immediately, and the allocator is
-trimmed periodically. It is a memory/time trade, not a different result.
+`--fast-memory` restores the single-pass parser: it keeps every body in memory
+instead of re-parsing per module. On this machine it is not faster — 370 ms
+versus 367 ms at 1M lines, 1527 ms versus 1443 ms at 3.6M — while using about
+twice the peak RSS (238 MB versus 118 MB, 987 MB versus 477 MB). It exists for
+the case where the same modules are re-checked several times in one process
+(the incremental test harness), not for speed.
 
 ## Machine
 

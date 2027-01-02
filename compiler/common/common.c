@@ -204,6 +204,21 @@ void arena_reset(Arena *a) {
     a->total = 0;
 }
 
+void arena_rewind(Arena *a, size_t keep_max) {
+    if (!a) return;
+    ArenaChunk *keep = NULL;
+    ArenaChunk *c = a->chunks;
+    while (c) {
+        ArenaChunk *n = c->next;
+        if (!keep && c->cap <= keep_max) { keep = c; keep->next = NULL; }
+        else free(c);
+        c = n;
+    }
+    if (keep) keep->used = 0;
+    a->chunks = keep;
+    a->total = 0;
+}
+
 ArenaMark arena_mark(Arena *a) {
     ArenaMark m;
     m.chunk = a->chunks;
@@ -766,7 +781,7 @@ int read_entire_file_hashed(Arena *a, const char *path, char **out_data,
             return -1;
         }
         if (got == 0) break;
-        hs_update(&hs, buf + off, (size_t)got);
+        if (out_hash) hs_update(&hs, buf + off, (size_t)got);
         off += (size_t)got;
     }
     close(fd);
@@ -784,14 +799,14 @@ int read_entire_file_hashed(Arena *a, const char *path, char **out_data,
     }
     *out_data = buf;
     *out_len = off;
-    *out_hash = hs_final(&hs);
+    if (out_hash) *out_hash = hs_final(&hs);
     return 0;
 }
 #else
 int read_entire_file_hashed(Arena *a, const char *path, char **out_data,
                             size_t *out_len, uint64_t *out_hash, FileSig *sig) {
     if (read_entire_file(a, path, out_data, out_len) != 0) return -1;
-    *out_hash = zag_hash64(*out_data, *out_len);
+    if (out_hash) *out_hash = zag_hash64(*out_data, *out_len);
     if (sig) file_signature(path, sig);
     return 0;
 }

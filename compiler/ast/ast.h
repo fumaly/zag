@@ -142,6 +142,7 @@ typedef struct FnDecl {
     size_t nparams;
     Type *ret;
     Stmt *body;                 /* NULL for extern */
+    uint32_t body_tok;          /* two-phase parse: token index of the body's '{' */
     /* semantic-analysis bookkeeping */
     bool analyzed;
     bool returns_on_all_paths;

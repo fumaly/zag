@@ -100,8 +100,10 @@ static void print_help(FILE *out) {
     "  --timings                    print phase timings\n"
     "  --why                        explain each module's cache decision\n"
     "  --jobs N                     hashing worker count (0 = automatic)\n"
-    "  --low-memory                 discard module bodies after parsing (slower,\n"
-    "                               much lower peak memory on large projects)\n"
+    "  --low-memory                 two-phase parse (headers, then bodies on\n"
+    "                               demand); the default, and the lowest peak RSS\n"
+    "  --fast-memory                single-pass parse: keeps every body in memory\n"
+    "                               (higher peak RSS, no second lex pass)\n"
     "  --cache-dir <dir>            override the cache directory\n"
     "  --no-ownership               disable ownership/borrow checking\n"
     "\n"
@@ -425,6 +427,11 @@ static void print_check_report(const CheckOutcome *out) {
            (unsigned long long)st->modules, (unsigned long long)st->parsed,
            (unsigned long long)st->interface_hits, (unsigned long long)st->body_hits,
            (unsigned long long)st->body_misses);
+    printf("invalidations: %llu (own source changed %llu, dependents of changed "
+           "interfaces %llu), rebuilt %llu\n",
+           (unsigned long long)(st->invalidated_self + st->invalidated_deps),
+           (unsigned long long)st->invalidated_self, (unsigned long long)st->invalidated_deps,
+           (unsigned long long)st->parsed);
     printf("manifest no-op hits: %llu\n", (unsigned long long)st->manifest_hits);
     printf("source bytes hashed: %llu\n", (unsigned long long)st->bytes_hashed);
     printf("incremental: %s%s\n", out->used_incremental ? "yes" : "no",
@@ -443,6 +450,7 @@ static int cmd_check(int argc, char **argv) {
     memset(&opts, 0, sizeof opts);
     opts.use_cache = true;
     opts.ownership = true;
+    opts.low_memory = true;
     const char *file = NULL;
 
     for (int i = 0; i < argc; i++) {
@@ -454,6 +462,7 @@ static int cmd_check(int argc, char **argv) {
         else if (!strcmp(a, "--timings")) opts.timings = true;
         else if (!strcmp(a, "--no-ownership")) opts.ownership = false;
         else if (!strcmp(a, "--low-memory")) opts.low_memory = true;
+        else if (!strcmp(a, "--fast-memory")) opts.fast_memory = true;
         else if (!strcmp(a, "--cache-dir")) {
             if (++i >= argc) { fprintf(stderr, "zag: --cache-dir requires a directory\n"); return EXIT_USAGE; }
             opts.cache_dir = argv[i];

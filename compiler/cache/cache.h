@@ -23,7 +23,18 @@
 #include "../modules/modules.h"
 #include "../semantic/semantic.h"
 
-#define ZAG_CACHE_FORMAT 5
+#define ZAG_CACHE_FORMAT 6
+
+/* Entries are packed into a small, fixed number of shard files instead of one
+ * file per module. Creating a file per module costs ~35 us on Linux
+ * (open+write+close plus directory/inode work), which dominated a cold check
+ * on large projects; rewriting 64 shards costs about the same as writing the
+ * bytes once. Shards are chosen by path hash, so a shard holds the entries of
+ * unrelated modules and a single-module edit touches one shard. */
+#define ZAG_CACHE_SHARDS 64
+/* A shard is compacted (rewritten with one entry per path) once it exceeds
+ * this size, which bounds the cache to ZAG_CACHE_SHARDS * this value. */
+#define ZAG_CACHE_SHARD_MAX (8u * 1024u * 1024u)
 
 typedef struct CacheStats {
     uint64_t lookups;
@@ -40,6 +51,8 @@ typedef struct CacheStats {
     uint64_t body_misses;
     uint64_t manifest_hits;
     uint64_t local_hits;
+    uint64_t invalidated_self;  /* module re-checked because its own source changed */
+    uint64_t invalidated_deps;  /* module re-checked because a dependency changed */
 } CacheStats;
 
 typedef struct CacheEntry {
@@ -65,15 +78,37 @@ typedef struct CacheEntry {
     size_t meta_off, meta_len;
 } CacheEntry;
 
+typedef struct ShardSlot {
+    size_t off;             /* offset of the entry bytes inside the shard */
+    size_t len;
+    uint64_t content_hash;
+} ShardSlot;
+
+/* One shard: the on-disk index built from the last read, plus the entries
+ * this run appended (flushed in one rewrite at the end of the run). */
+typedef struct Shard {
+    bool indexed;           /* on-disk index built */
+    bool loaded;            /* the shard file existed when indexed */
+    size_t on_disk_bytes;
+    StrMap by_path;         /* path -> ShardSlot* (last entry wins) */
+    StrBuf pending;         /* entries written this run, length-prefixed */
+    StrMap pending_path;    /* path -> ShardSlot* inside `pending` */
+    size_t live_bytes;      /* bytes of the entries indexed from disk */
+    bool dirty;
+} Shard;
+
 typedef struct CacheDB {
     Arena *arena;
+    Arena *shard_arena;         /* survives the per-entry mark/release */
     char *dir;
     const char *tag;
     uint64_t tag_hash;
     bool enabled;
     bool dir_ready;             /* cache directory verified this run */
+    bool scrub_done;            /* legacy entry files removed */
     CacheStats stats;
     StrMap entries;             /* path -> CacheEntry* */
+    Shard shards[ZAG_CACHE_SHARDS];
 } CacheDB;
 
 /* Opens (or creates lazily) the cache. `root_file` determines the default
@@ -151,6 +186,11 @@ bool cache_manifest_write(CacheDB *db, const char *root, bool complete,
 
 /* Deletes every file in the cache directory. */
 void cache_clear(CacheDB *db);
+
+/* Flushes buffered shard entries to disk. Must be called once at the end of a
+ * run; without it the entries written during the run are dropped (safe, just
+ * slower next time). */
+void cache_finish(CacheDB *db);
 
 void cache_report(CacheDB *db, FILE *out);
 

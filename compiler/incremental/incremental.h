@@ -15,7 +15,8 @@ typedef struct CheckOptions {
     bool ownership;        /* ownership/borrow checking (default on) */
     const char *cache_dir; /* --cache-dir override */
     int jobs;              /* --jobs N (0 = auto; check is single-threaded) */
-    bool low_memory;       /* discard bodies after parsing; reparse to check */
+    bool low_memory;       /* two-phase parse: headers first, bodies on demand */
+    bool fast_memory;      /* force the single-pass parse (higher peak RSS) */
 } CheckOptions;
 
 typedef struct CheckOutcome {

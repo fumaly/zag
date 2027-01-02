@@ -5,7 +5,7 @@ license: MIT. See LICENSE at the repository root.
 compatibility: Requires the zag compiler (built from source with CMake, LLVM 19, and a C11 compiler) and a POSIX shell. Generated programs need a C driver for linking.
 metadata:
   language: zag
-  compiler-version: "0.0.5"
+  compiler-version: "0.0.6"
   repository: https://github.com/compact-disk/zag
 allowed-tools: Bash Read Write Edit Glob Grep
 ---
@@ -50,7 +50,7 @@ them:
 command -v zag && zag version
 ```
 
-`zag version` prints something like `Zag v0.0.5 (LLVM 19.1.1)`. If the binary
+`zag version` prints something like `Zag v0.0.6 (LLVM 19.1.1)`. If the binary
 is missing, build it (see [references/compiler-usage.md](references/compiler-usage.md))
 or stop and report that Zag is not installed. Do not guess the language from
 the version number.

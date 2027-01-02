@@ -49,6 +49,11 @@ def stats(text):
         d.update(loaded=int(m.group(1)), parsed=int(m.group(2)),
                  iface_hits=int(m.group(3)), body_hits=int(m.group(4)),
                  body_misses=int(m.group(5)))
+    m = re.search(r"invalidations: (\d+) \(own source changed (\d+), dependents of "
+                  r"changed interfaces (\d+)\), rebuilt (\d+)", text)
+    if m:
+        d.update(invalidated=int(m.group(1)), invalidated_self=int(m.group(2)),
+                 invalidated_deps=int(m.group(3)), rebuilt=int(m.group(4)))
     m = re.search(r"source bytes hashed: (\d+)", text)
     if m:
         d["hashed"] = int(m.group(1))
@@ -89,6 +94,8 @@ def main():
         check(st.get("manifest", 0) >= 1, "warm no-op uses the manifest fast path")
         check(st.get("parsed", 1) == 0, "warm no-op parses no modules")
         check(st.get("body_misses", 1) == 0, "warm no-op recomputes no bodies")
+        check(st.get("invalidated", 1) == 0, "warm no-op invalidates nothing")
+        check(st.get("rebuilt", 1) == 0, "warm no-op rebuilds no modules")
 
         # Local body edit: only util is invalidated.
         write(os.path.join(proj, "util.zag"),
@@ -97,6 +104,11 @@ def main():
         st = stats(out)
         check(rc == 0, "body edit check succeeds")
         check(st.get("body_misses", 0) == 1, "body edit rechecks exactly one module")
+        check(st.get("invalidated_self", 0) == 1,
+              "body edit is reported as a self invalidation")
+        check(st.get("invalidated_deps", 1) == 0,
+              "body edit invalidates no dependents")
+        check(st.get("rebuilt", 0) == 1, "body edit rebuilds one module")
 
         # Unrelated module edit: only right is invalidated.
         write(os.path.join(proj, "right.zag"),
@@ -114,6 +126,11 @@ def main():
         st = stats(out)
         check(rc == 0, "interface change check succeeds")
         check(st.get("body_misses", 0) >= 1, "interface change invalidates the changed module")
+        check(st.get("invalidated_deps", 0) >= 1,
+              "interface change is reported as a dependent invalidation")
+        check(st.get("invalidated", -1) ==
+              st.get("invalidated_self", 0) + st.get("invalidated_deps", 0),
+              "invalidation total is the sum of self and dependent invalidations")
 
         # Change a call site after the interface change.
         write(main_zag,

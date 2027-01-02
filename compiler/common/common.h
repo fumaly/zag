@@ -46,6 +46,10 @@ typedef struct Arena {
 Arena *arena_create(void);
 void arena_destroy(Arena *a);
 void arena_reset(Arena *a);   /* frees all but one small chunk for reuse */
+/* Rewinds the arena to empty but keeps its largest chunk (up to `keep_max`
+ * bytes) for reuse. A per-module scratch arena then pays one malloc for the
+ * whole compilation instead of one per module. */
+void arena_rewind(Arena *a, size_t keep_max);
 
 /* Mark/release for short-lived scratch work: everything allocated after the
  * mark is reclaimed and the marked chunk rewinds to its previous fill. */
@@ -254,7 +258,9 @@ typedef struct FileSig {
 } FileSig;
 
 int read_entire_file(Arena *arena, const char *path, char **out_data, size_t *out_len);
-/* Reads a file in one pass and hashes the bytes as they arrive. `sig` (when
+/* Reads a file in one pass and hashes the bytes as they arrive. `out_hash`
+ * may be NULL to skip hashing (the caller already has a verified hash).
+ * `sig` (when
  * non-NULL) receives the file identity from the same fstat. */
 int read_entire_file_hashed(Arena *arena, const char *path, char **out_data,
                             size_t *out_len, uint64_t *out_hash, FileSig *sig);

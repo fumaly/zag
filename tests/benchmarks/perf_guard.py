@@ -55,11 +55,13 @@ def main():
             print("FAIL could not read --stats output")
             return 1
         parsed = int(m.group(2))
-        low_ms, low_mb, rc = timed_rss(
+        # The default is the two-phase parse; --fast-memory keeps every body in
+        # memory and is the high-water mark the default must stay under.
+        fast_ms, fast_mb, rc = timed_rss(
             args.zag, str(proj),
-            ["check", "--clear-cache", "--low-memory", main_zag])
+            ["check", "--clear-cache", "--fast-memory", main_zag])
         if rc != 0:
-            print(f"FAIL --low-memory exited {rc}")
+            print(f"FAIL --fast-memory exited {rc}")
             return 1
 
         problems = []
@@ -76,12 +78,13 @@ def main():
             problems.append(f"warm peak RSS {warm_mb} MB exceeds 256 MiB")
         # Sanitizers add allocator overhead/quarantine; allow a small margin so
         # the guard still catches a real reversal without failing ASan builds.
-        if low_mb > cold_mb + 64:
-            problems.append(f"--low-memory RSS {low_mb} MB exceeds normal {cold_mb} MB + 64")
+        if cold_mb > fast_mb + 64:
+            problems.append(f"default RSS {cold_mb} MB exceeds --fast-memory "
+                            f"{fast_mb} MB + 64: two-phase parsing regressed")
 
         print(f"perf guard: cold {cold_ms:.0f} ms / {cold_mb} MB, "
               f"warm {warm_ms:.1f} ms / {warm_mb} MB (parsed {parsed}), "
-              f"low-memory {low_ms:.0f} ms / {low_mb} MB")
+              f"fast-memory {fast_ms:.0f} ms / {fast_mb} MB")
         for p in problems:
             print("FAIL " + p)
         return 0 if not problems else 1
