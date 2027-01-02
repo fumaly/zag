@@ -46,6 +46,10 @@ typedef struct Arena {
 Arena *arena_create(void);
 void arena_destroy(Arena *a);
 void arena_reset(Arena *a);   /* frees all but one small chunk for reuse */
+/* Rewinds the arena to empty but keeps its largest chunk (up to `keep_max`
+ * bytes) for reuse. A per-module scratch arena then pays one malloc for the
+ * whole compilation instead of one per module. */
+void arena_rewind(Arena *a, size_t keep_max);
 
 /* Mark/release for short-lived scratch work: everything allocated after the
  * mark is reclaimed and the marked chunk rewinds to its previous fill. */

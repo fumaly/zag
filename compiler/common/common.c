@@ -204,6 +204,21 @@ void arena_reset(Arena *a) {
     a->total = 0;
 }
 
+void arena_rewind(Arena *a, size_t keep_max) {
+    if (!a) return;
+    ArenaChunk *keep = NULL;
+    ArenaChunk *c = a->chunks;
+    while (c) {
+        ArenaChunk *n = c->next;
+        if (!keep && c->cap <= keep_max) { keep = c; keep->next = NULL; }
+        else free(c);
+        c = n;
+    }
+    if (keep) keep->used = 0;
+    a->chunks = keep;
+    a->total = 0;
+}
+
 ArenaMark arena_mark(Arena *a) {
     ArenaMark m;
     m.chunk = a->chunks;
